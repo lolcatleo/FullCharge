@@ -1,0 +1,35 @@
+name: Release
+
+# Pushing a tag such as v1.3.0 builds the app and publishes it. The notes come
+# from docs/releases/<tag>.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Windows toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+      - name: Build
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+          mkdir out
+          cp target/x86_64-pc-windows-gnu/release/Fullcharge.exe out/
+          cd out && sha256sum Fullcharge.exe > Fullcharge.exe.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" out/*
+          --verify-tag --prerelease
+          --title "Fullcharge ${GITHUB_REF_NAME#v}"
+          --notes-file "docs/releases/$GITHUB_REF_NAME.md"
