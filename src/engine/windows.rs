@@ -33,6 +33,8 @@ struct State {
     ticks: u32,
     /// Already told that the laptop holds its CPU back.
     told: bool,
+    /// Windows is shutting down and the settings are already dealt with.
+    ending: bool,
 }
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
@@ -102,6 +104,8 @@ impl State {
             self.notify(e, true);
         } else if status.battery_saver {
             self.notify("Battery saver is on and slows the PC down. Turn it off in Windows.", true);
+        } else if self.controller.needs_restart() {
+            self.notify("Some changes only work after a restart. Leave this on, restart, then turn it on again.", false);
         }
         self.publish(status, true);
     }
@@ -137,12 +141,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             WM_COMMAND_FROM_UI if w == Command::Quit as usize => {
                 // The UI thread checks the result once this thread is done.
-                let _ = state.controller.disable();
+                if !state.ending {
+                    let _ = state.controller.disable();
+                }
                 quit = true;
             }
             // Shutdown, restart or sign out: last chance to put things back.
             WM_ENDSESSION if w != 0 => {
-                let _ = state.controller.disable();
+                let _ = state.controller.pause();
+                state.ending = true;
             }
             _ => return false,
         }
@@ -202,6 +209,7 @@ impl Engine {
                     repaint: Box::new(repaint),
                     ticks: 0,
                     told: false,
+                    ending: false,
                 };
                 state.controller.set_stop_at(stop_at);
                 match state.controller.recover() {

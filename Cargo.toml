@@ -1,6 +1,6 @@
 [package]
 name = "fullcharge"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 authors = ["lolcat"]
 description = "Plugged-in performance while running on battery"

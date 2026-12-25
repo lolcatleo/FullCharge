@@ -130,13 +130,13 @@ fn reg_delete(root: Root, key: &str, value: &str) -> Result<(), String> {
     }
 }
 
-/// Names of the keys below a key of the current user.
-fn subkeys(key: &str) -> Vec<String> {
+/// Names of the keys below a key.
+fn subkeys(root: Root, key: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut handle: HKEY = null_mut();
     // SAFETY: the handle is only used after it was opened, and closed once.
     unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(key).as_ptr(), 0, KEY_READ, &mut handle) != ERROR_SUCCESS {
+        if RegOpenKeyExW(hive(root), wide(key).as_ptr(), 0, KEY_READ, &mut handle) != ERROR_SUCCESS {
             return names;
         }
         for i in 0..500 {
@@ -153,6 +153,20 @@ fn subkeys(key: &str) -> Vec<String> {
         RegCloseKey(handle);
     }
     names
+}
+
+/// Driver keys of one kind of device where a value starts with `start`.
+fn device_keys(class: &str, value: &str, start: &str) -> Vec<String> {
+    let class = format!(r"SYSTEM\CurrentControlSet\Control\Class\{class}");
+    subkeys(Root::LocalMachine, &class)
+        .into_iter()
+        .filter(|k| k.len() == 4 && k.bytes().all(|b| b.is_ascii_digit()))
+        .map(|k| format!(r"{class}\{k}"))
+        .filter(|key| match reg_read(Root::LocalMachine, key, value) {
+            Ok(Some(RegValue::Text(t))) => t.to_lowercase().starts_with(start),
+            _ => false,
+        })
+        .collect()
 }
 
 fn text(units: &[u16]) -> String {
@@ -219,6 +233,10 @@ pub fn describe_pc() -> Vec<String> {
     graphics.sort();
     graphics.dedup();
     lines.push(format!("Graphics: {}", graphics.join(", ")));
+    let fixed = subkeys(Root::LocalMachine, r"SOFTWARE\Policies\Microsoft\Power\PowerSettings").len();
+    if fixed > 0 {
+        lines.push(format!("{fixed} power settings are fixed by a policy on this PC and can't change"));
+    }
     if let Some((limit, max)) = cpu_limit() {
         lines.push(format!("CPU: allowed {limit} of {max} MHz"));
     }
@@ -437,7 +455,7 @@ impl Backend for Windows {
 
     fn games(&self) -> Vec<String> {
         const LIST: &str = r"System\GameConfigStore\Children";
-        let mut games: Vec<String> = subkeys(LIST)
+        let mut games: Vec<String> = subkeys(Root::CurrentUser, LIST)
             .into_iter()
             .filter_map(|k| match reg_read(Root::CurrentUser, &format!(r"{LIST}\{k}"), "MatchedExeFullPath") {
                 Ok(Some(RegValue::Text(path))) => Some(path),
@@ -448,6 +466,15 @@ impl Backend for Windows {
         games.sort();
         games.dedup();
         games
+    }
+
+    fn nvidia_keys(&self) -> Vec<String> {
+        device_keys("{4d36e968-e325-11ce-bfc1-08002be10318}", "ProviderName", "nvidia")
+    }
+
+    fn network_keys(&self) -> Vec<String> {
+        // Built-in adapters only: virtual ones have nothing to switch off.
+        device_keys("{4d36e972-e325-11ce-bfc1-08002be10318}", "MatchingDeviceId", r"pci\")
     }
 
     fn describe_pc(&self) -> Vec<String> {

@@ -69,7 +69,24 @@ They are kept in `HKLM\SOFTWARE\lolcat\Fullcharge` on Windows and in
 | `HKLM\SYSTEM\CurrentControlSet\Control\Power\CoalescingTimerInterval` | deleted if present |
 | `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\CoalescingTimerInterval` | deleted if present |
 
-Some of these only affect programs started afterwards, or need a restart.
+Some of these only affect programs started afterwards.
+
+The next ones are only added where they are missing. If the value exists already,
+Fullcharge leaves it alone and says so in the log. They work after a restart, so they
+stay through one, until you turn full performance off, restore, or close the app.
+
+| Value | Created as |
+| --- | --- |
+| `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\GlobalTimerResolutionRequests` | 1 |
+| `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` | 5 |
+| `HKLM\SYSTEM\CurrentControlSet\Services\USB\DisableSelectiveSuspend` | 1 |
+| `HKLM\SYSTEM\CurrentControlSet\Control\Power\EnergyEstimationEnabled` | 0 |
+| `...\Control\Power\EnergyEstimation\TaggedEnergy\DisableTaggedEnergyLogging` | 1 |
+| NVIDIA driver key: `PerfLevelSrc`, `PowerMizerEnable`, `PowerMizerLevel`, `PowerMizerLevelAC` | 0x2222, 1, 1, 1 |
+| Built-in network adapters: `PnPCapabilities` | 24 |
+
+It never touches the Intel thermal service (`esifsvc`) or the processor drivers
+(`intelppm`, `Processor`). They keep the laptop from overheating.
 
 ## What it changes on Linux
 
@@ -114,7 +131,7 @@ On Linux:
 
 - You press Turn off, press Restore original settings, or close the window (minimizing keeps it on).
 - The battery drops to the level you chose while unplugged. It starts out at 10%.
-- You shut down, restart or sign out.
+- You shut down, restart or sign out. Values that need a restart stay, see above.
 - After a crash or power cut: on Windows, the next time you open the app. On Linux, a
   restart resets most of it, and Restore brings back the rest.
 

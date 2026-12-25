@@ -89,6 +89,41 @@ const DRIVER: [(u32, u32, &str); 3] = [
     (0x1057_eb71, 1, "NVIDIA power management mode"),
 ];
 
+/// Added only where the value does not exist yet, because one that does was put
+/// there by Windows, a driver or the user. All of them wait for a restart.
+fn added_after_restart(nvidia: Vec<String>, network: Vec<String>) -> Vec<(RegPath, RegValue)> {
+    let mut all: Vec<(String, &str, u32)> = [
+        // Timers as exact as a game asks for, even while its window is hidden.
+        (r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests", 1),
+        // Overlay planes off: NVIDIA's own advice against stutter and flicker.
+        (r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5),
+        // USB ports never sleep.
+        (r"SYSTEM\CurrentControlSet\Services\USB", "DisableSelectiveSuspend", 1),
+        // No bookkeeping of how much energy each program uses.
+        (r"SYSTEM\CurrentControlSet\Control\Power", "EnergyEstimationEnabled", 0),
+        (
+            r"SYSTEM\CurrentControlSet\Control\Power\EnergyEstimation\TaggedEnergy",
+            "DisableTaggedEnergyLogging",
+            1,
+        ),
+    ]
+    .into_iter()
+    .map(|(key, name, value)| (key.to_string(), name, value))
+    .collect();
+    for key in nvidia {
+        // Fixed top speed on battery and on the charger.
+        for (name, value) in
+            [("PerfLevelSrc", 0x2222), ("PowerMizerEnable", 1), ("PowerMizerLevel", 1), ("PowerMizerLevelAC", 1)]
+        {
+            all.push((key.clone(), name, value));
+        }
+    }
+    // Windows may not switch network adapters off to save power.
+    all.extend(network.into_iter().map(|key| (key, "PnPCapabilities", 24)));
+    let path = |key, name: &str| RegPath { root: Root::LocalMachine, key, name: name.into() };
+    all.into_iter().map(|(key, name, value)| (path(key, name), RegValue::Number(value))).collect()
+}
+
 /// Where Windows keeps which graphics chip a program uses.
 const GPU_CHOICES: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 
@@ -204,6 +239,9 @@ pub trait Backend: Store {
     fn write_registry(&mut self, path: &RegPath, v: Option<&RegValue>) -> Result<(), String>;
     /// Programs that Windows knows to be games, by their full path.
     fn games(&self) -> Vec<String>;
+    /// Registry keys of the NVIDIA graphics driver and of network adapters.
+    fn nvidia_keys(&self) -> Vec<String>;
+    fn network_keys(&self) -> Vec<String>;
     fn has_nvidia(&self) -> bool;
     /// None when the user never chose a value.
     fn read_driver(&self, id: u32) -> Result<Option<u32>, String>;
@@ -222,12 +260,17 @@ pub trait Backend: Store {
 pub enum Change {
     Setting { scheme: Guid, group: Guid, setting: Guid, old: u32, new: u32 },
     Mode { old: Guid, new: Guid },
-    Registry { path: RegPath, old: Option<RegValue>, new: Option<RegValue> },
+    /// `lasting` ones only work after a restart.
+    Registry { path: RegPath, old: Option<RegValue>, new: Option<RegValue>, lasting: bool },
     Driver { id: u32, old: Option<u32>, new: u32 },
     Screen { name: String, old: u32, new: u32 },
 }
 
 impl Change {
+    fn lasts(&self) -> bool {
+        matches!(self, Change::Registry { lasting: true, .. })
+    }
+
     /// False when the value was already what we want.
     fn matters(&self) -> bool {
         match self {
@@ -279,8 +322,9 @@ fn encode(changes: &[Change]) -> String {
                 format!("setting\t{scheme}\t{group}\t{setting}\t{old}\t{new}")
             }
             Change::Mode { old, new } => format!("mode\t{old}\t{new}"),
-            Change::Registry { path, old, new } => format!(
-                "registry\t{}\t{}\t{}\t{}\t{}",
+            Change::Registry { path, old, new, lasting } => format!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                if *lasting { "lasting" } else { "registry" },
                 path.root.name(), path.key, path.name, encode_value(old), encode_value(new),
             ),
             Change::Driver { id, old, new } => {
@@ -308,6 +352,7 @@ fn decode(text: &str) -> Result<Vec<Change>, String> {
         },
         old,
         new: Some(RegValue::Number(1)),
+        lasting: false,
     };
     lines
         .map(|line| match line.split(separator).collect::<Vec<_>>()[..] {
@@ -319,7 +364,7 @@ fn decode(text: &str) -> Result<Vec<Change>, String> {
                 new: num(new)?,
             }),
             ["mode", old, new] => Ok(Change::Mode { old: old.parse()?, new: new.parse()? }),
-            ["registry", root, key, name, old, new] => Ok(Change::Registry {
+            [kind @ ("registry" | "lasting"), root, key, name, old, new] => Ok(Change::Registry {
                 path: RegPath {
                     root: match root {
                         "HKEY_LOCAL_MACHINE" => Root::LocalMachine,
@@ -331,6 +376,7 @@ fn decode(text: &str) -> Result<Vec<Change>, String> {
                 },
                 old: decode_value(old)?,
                 new: decode_value(new)?,
+                lasting: kind == "lasting",
             }),
             ["driver", id, old, new] => Ok(Change::Driver {
                 id: num(id)?,
@@ -418,7 +464,7 @@ impl<B: Backend> Platform for B {
             match self.read_registry(&path) {
                 // The backup is one line per change.
                 Ok(Some(RegValue::Text(t))) if t.contains(['\t', '\n', '\r']) => self.log(LogKind::Failed, format!("Skipped {path}: its value can't be backed up")),
-                Ok(old) => changes.push(Change::Registry { path, old, new }),
+                Ok(old) => changes.push(Change::Registry { path, old, new, lasting: false }),
                 Err(e) => self.log(LogKind::Failed, format!("Skipped {path}: {e}")),
             }
         }
@@ -436,7 +482,15 @@ impl<B: Backend> Platform for B {
                 text.push(';');
             }
             let new = Some(RegValue::Text(text + "GpuPreference=2;"));
-            changes.push(Change::Registry { path, old: old.map(RegValue::Text), new });
+            changes.push(Change::Registry { path, old: old.map(RegValue::Text), new, lasting: false });
+        }
+        for (path, new) in added_after_restart(self.nvidia_keys(), self.network_keys()) {
+            match self.read_registry(&path) {
+                Ok(None) => changes.push(Change::Registry { path, old: None, new: Some(new), lasting: true }),
+                Ok(Some(now)) if now == new => {}
+                Ok(Some(now)) => self.log(LogKind::Info, format!("Left {path} as it was: {now}")),
+                Err(e) => self.log(LogKind::Info, format!("Left {path} as it was: {e}")),
+            }
         }
         if self.has_nvidia() {
             for (id, new, name) in DRIVER {
@@ -465,6 +519,14 @@ impl<B: Backend> Platform for B {
         c.matters()
     }
 
+    fn outlasts(c: &Change) -> bool {
+        c.lasts()
+    }
+
+    fn same_place(a: &Change, b: &Change) -> bool {
+        matches!((a, b), (Change::Registry { path: a, .. }, Change::Registry { path: b, .. }) if a == b)
+    }
+
     fn is_main(c: &Change) -> bool {
         matches!(c, Change::Setting { .. })
     }
@@ -475,7 +537,7 @@ impl<B: Backend> Platform for B {
                 self.write_dc(*scheme, *group, *setting, if new_value { *new } else { *old })
             }
             Change::Mode { old, new } => self.set_dc_mode(if new_value { *new } else { *old }),
-            Change::Registry { path, old, new } => {
+            Change::Registry { path, old, new, .. } => {
                 self.write_registry(path, if new_value { new } else { old }.as_ref())
             }
             Change::Driver { id, old, new } => self.write_driver(*id, if new_value { Some(*new) } else { *old }),
@@ -492,11 +554,12 @@ impl<B: Backend> Platform for B {
             Change::Mode { .. } => {
                 (LogKind::Changed, "Changed the battery power mode to Best performance".into())
             }
-            Change::Registry { path, old: Some(old), new: Some(new) } => {
+            Change::Registry { path, old: Some(old), new: Some(new), .. } => {
                 (LogKind::Changed, format!("Changed {path}: {old} to {new}"))
             }
             Change::Registry { path, new: Some(new), .. } => {
-                (LogKind::Created, format!("Created {path} = {new}"))
+                let wait = if c.lasts() { ", works after a restart" } else { "" };
+                (LogKind::Created, format!("Created {path} = {new}{wait}"))
             }
             Change::Registry { path, .. } => (LogKind::Deleted, format!("Deleted {path}")),
             Change::Driver { id, old, new } => {
@@ -591,7 +654,10 @@ mod tests {
         fn load_backup(&self) -> Result<Option<String>, String> { Ok(self.backup.clone()) }
         fn save_backup(&mut self, t: &str) -> Result<(), String> {
             if self.deny_backup { return Err("denied".into()); }
-            assert!(self.backup.is_none(), "overwrote a backup");
+            // Only the part that waits for a restart may be written over.
+            let old = self.backup.as_deref().map(|b| decode(b).unwrap()).unwrap_or_default();
+            let new = decode(t).unwrap();
+            assert!(old.iter().all(|c| new.contains(c) || !c.lasts()), "lost part of a backup");
             self.backup = Some(t.into());
             Ok(())
         }
@@ -624,6 +690,8 @@ mod tests {
         fn dc_mode(&self) -> Option<Guid> { self.dc_mode }
         fn set_dc_mode(&mut self, m: Guid) -> Result<(), String> { self.dc_mode = Some(m); Ok(()) }
         fn games(&self) -> Vec<String> { vec![r"C:\Games\a.exe".into()] }
+        fn nvidia_keys(&self) -> Vec<String> { vec!["gpu".into()] }
+        fn network_keys(&self) -> Vec<String> { vec!["wifi".into()] }
         fn has_nvidia(&self) -> bool { true }
         fn read_driver(&self, id: u32) -> Result<Option<u32>, String> { Ok(self.driver.get(&id).copied()) }
         fn write_driver(&mut self, id: u32, v: Option<u32>) -> Result<(), String> {
@@ -672,7 +740,7 @@ mod tests {
     fn enable_matches_ac_and_disable_restores_exactly() {
         let mut c = Controller::new(laptop());
         c.enable(&battery(80)).unwrap();
-        assert_eq!(c.matched(), Matched { done: 20, total: 20 });
+        assert_eq!(c.matched(), Matched { done: 30, total: 30 });
         assert_eq!(c.backend.dc[&(PLAN, CPU, Guid(1))], 100);
         assert_eq!(c.backend.dc[&(MODE, CPU, Guid(1))], 20);
         assert_eq!(c.backend.dc[&(OTHER_PLAN, CPU, Guid(1))], 30);
@@ -744,8 +812,9 @@ mod tests {
         c.enable(&battery(50)).unwrap();
         let mut next = Controller::new(c.backend.clone());
         assert_eq!(next.recover(), Ok(true));
-        unchanged(&next.backend, &laptop());
         assert_eq!(next.recover(), Ok(false));
+        next.disable().unwrap();
+        unchanged(&next.backend, &laptop());
     }
 
     #[test]
@@ -825,6 +894,52 @@ mod tests {
     }
 
     #[test]
+    fn restart_changes_stay_until_turned_off() {
+        let original = laptop();
+        let mut c = Controller::new(original.clone());
+        c.enable(&battery(50)).unwrap();
+        assert!(c.needs_restart());
+        c.pause().unwrap();
+        // Only those are left, and the next start does not undo them.
+        let added = added_after_restart(vec!["gpu".into()], vec!["wifi".into()]);
+        assert_eq!(c.backend.registry.len(), added.len());
+        assert_eq!(c.saved(), added.len());
+        let mut next = Controller::new(c.backend.clone());
+        assert_eq!(next.recover(), Ok(false));
+        next.enable(&battery(50)).unwrap();
+        assert!(!next.needs_restart());
+        next.disable().unwrap();
+        unchanged(&next.backend, &original);
+    }
+
+    #[test]
+    fn a_crash_after_a_restart_loses_no_originals() {
+        let original = laptop();
+        let mut c = Controller::new(original.clone());
+        c.enable(&battery(50)).unwrap();
+        let mut next = Controller::new(c.backend.clone());
+        assert_eq!(next.recover(), Ok(true));
+        next.disable().unwrap();
+        unchanged(&next.backend, &original);
+    }
+
+    #[test]
+    fn existing_values_are_not_replaced() {
+        let mut original = laptop();
+        for (path, _) in added_after_restart(vec!["gpu".into()], vec!["wifi".into()]) {
+            original.registry.insert(path, RegValue::Number(77));
+        }
+        let mut c = Controller::new(original.clone());
+        c.enable(&battery(50)).unwrap();
+        assert!(!c.needs_restart());
+        for (path, _) in added_after_restart(vec!["gpu".into()], vec!["wifi".into()]) {
+            assert_eq!(c.backend.registry[&path], RegValue::Number(77));
+        }
+        c.disable().unwrap();
+        unchanged(&c.backend, &original);
+    }
+
+    #[test]
     fn reads_the_backup_of_version_1() {
         let text = format!("{OLD_BACKUP_HEADER}\nmode {} {}\nthrottling 0\nthrottling absent", Guid(0), MODE);
         let changes = decode(&text).unwrap();
@@ -836,9 +951,9 @@ mod tests {
     fn reg_file_escapes_and_deletes() {
         let path = RegPath { root: Root::CurrentUser, key: r"A\B".into(), name: "n".into() };
         let text = reg_file(&[
-            Change::Registry { path: path.clone(), old: None, new: Some(RegValue::Number(1)) },
-            Change::Registry { path: path.clone(), old: Some(RegValue::Number(255)), new: None },
-            Change::Registry { path, old: Some(RegValue::Text(r#"a\"b"#.into())), new: None },
+            Change::Registry { path: path.clone(), old: None, new: Some(RegValue::Number(1)), lasting: false },
+            Change::Registry { path: path.clone(), old: Some(RegValue::Number(255)), new: None, lasting: false },
+            Change::Registry { path, old: Some(RegValue::Text(r#"a\"b"#.into())), new: None, lasting: false },
         ]);
         for part in ["[HKEY_CURRENT_USER\\A\\B]\n\"n\"=-\n", "\"n\"=dword:000000ff\n", r#""n"="a\\\"b""#] {
             assert!(text.contains(part), "{part} not in {text}");
