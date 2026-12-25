@@ -1,7 +1,7 @@
 name: Release
 
-# Pushing a tag such as v1.3.0 builds the app and publishes it. The notes come
-# from docs/releases/<tag>.md.
+# A new tag such as v1.3.0 builds the app and adds it to the release. Without a
+# release for the tag, one is made with the notes in docs/releases/<tag>.md.
 on:
   push:
     tags: ["v*"]
@@ -28,8 +28,11 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" out/*
-          --verify-tag --prerelease
-          --title "Fullcharge ${GITHUB_REF_NAME#v}"
-          --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+        # The release already exists when it was made on the GitHub website.
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+              --title "Fullcharge ${GITHUB_REF_NAME#v}" \
+              --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+          fi
+          gh release upload "$GITHUB_REF_NAME" out/* --clobber
