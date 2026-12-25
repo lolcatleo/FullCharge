@@ -17,6 +17,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 
 enum Event {
     SetOn(bool),
+    StopAt(u8),
     Quit,
     Helper(Message),
     /// The helper closed its output, so it ended.
@@ -36,6 +37,7 @@ struct Worker {
     events: Sender<Event>,
     helper: Option<Helper>,
     log_file: Option<File>,
+    stop_at: u8,
 }
 
 /// Originals still waiting to be put back, according to the backup.
@@ -112,7 +114,15 @@ impl Worker {
             let _ = events.send(Event::HelperEnded);
         });
         self.helper = Some(Helper { process, input, ready: false });
+        self.tell(&format!("{} {}", helper::STOP_AT, self.stop_at));
         Ok(())
+    }
+
+    /// If this fails the helper has ended, and says so by itself.
+    fn tell(&mut self, command: &str) {
+        if let Some(helper) = &mut self.helper {
+            let _ = writeln!(helper.input, "{command}").and_then(|_| helper.input.flush());
+        }
     }
 
     fn set_on(&mut self, on: bool) {
@@ -124,11 +134,7 @@ impl Worker {
                 return;
             }
         }
-        let command = if on { helper::ENABLE } else { helper::DISABLE };
-        if let Some(helper) = &mut self.helper {
-            // If this fails the helper has ended, and says so by itself.
-            let _ = writeln!(helper.input, "{command}").and_then(|_| helper.input.flush());
-        }
+        self.tell(if on { helper::ENABLE } else { helper::DISABLE });
     }
 
     fn hear(&mut self, message: Message) {
@@ -193,6 +199,10 @@ impl Worker {
         loop {
             match inbox.recv_timeout(REFRESH) {
                 Ok(Event::SetOn(on)) => self.set_on(on),
+                Ok(Event::StopAt(percent)) => {
+                    self.stop_at = percent;
+                    self.tell(&format!("{} {percent}", helper::STOP_AT));
+                }
                 Ok(Event::Helper(message)) => self.hear(message),
                 Ok(Event::HelperEnded) => self.helper_ended(),
                 Ok(Event::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -235,7 +245,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(repaint: impl Fn() + Send + 'static) -> Result<Self, String> {
+    pub fn start(stop_at: u8, repaint: impl Fn() + Send + 'static) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(Snapshot { status: linux::status(), ..Default::default() }));
         let (events, inbox) = channel();
         let worker = Worker {
@@ -244,6 +254,7 @@ impl Engine {
             events: events.clone(),
             helper: None,
             log_file: None,
+            stop_at,
         };
         let thread = std::thread::spawn(move || worker.run(inbox));
         Ok(Self { events, shared, thread: Some(thread) })
@@ -258,6 +269,12 @@ impl Engine {
         if self.events.send(Event::SetOn(on)).is_err() {
             lock(&self.shared).busy = false;
         }
+    }
+}
+
+impl Engine {
+    pub fn set_stop_at(&self, percent: u8) {
+        let _ = self.events.send(Event::StopAt(percent));
     }
 }
 

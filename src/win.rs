@@ -1,6 +1,6 @@
 //! The real Windows power settings and registry.
 
-use crate::core::{LogKind, Status, Store};
+use crate::core::{valid_stop, LogKind, Settings, Status, Store};
 use crate::engine::{add_line, LogLine};
 use crate::windows_plan::{Backend, Guid, RegPath, RegValue, Root};
 use std::ffi::c_void;
@@ -165,6 +165,24 @@ fn new_file(name: &str, extension: &str) -> Result<(PathBuf, File), String> {
         }
     }
     Err("too many files with the same name".into())
+}
+
+/// Anything missing or unreadable keeps its default.
+pub fn load_settings() -> Settings {
+    let number = |name| match reg_read(Root::LocalMachine, APP_KEY, name) {
+        Ok(Some(RegValue::Number(n))) => Some(n),
+        _ => None,
+    };
+    let usual = Settings::default();
+    Settings {
+        stop_at: number("StopAt").map_or(usual.stop_at, |n| valid_stop(n.min(100) as u8)),
+        glass: number("LiquidGlass").map_or(usual.glass, |n| n != 0),
+    }
+}
+
+pub fn save_settings(s: Settings) -> Result<(), String> {
+    reg_write(Root::LocalMachine, APP_KEY, "StopAt", &RegValue::Number(s.stop_at.into()))?;
+    reg_write(Root::LocalMachine, APP_KEY, "LiquidGlass", &RegValue::Number(s.glass.into()))
 }
 
 /// Shows the folder in File Explorer.

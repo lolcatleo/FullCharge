@@ -1,7 +1,7 @@
 //! What the window knows about the boost. The work itself happens elsewhere:
 //! on a thread in Windows, in a separate process with admin rights on Linux.
 
-use crate::core::{Event, LogKind, Matched, Status, CUTOFF_PERCENT};
+use crate::core::{Event, LogKind, Matched, Status};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(target_os = "linux")]
@@ -60,7 +60,8 @@ fn lock(m: &Mutex<Snapshot>) -> MutexGuard<'_, Snapshot> {
 pub fn describe(event: Event) -> (String, bool) {
     match event {
         Event::LowBattery(p) => {
-            (format!("Stopped at {p}% battery. Your normal settings are back. Plug in soon."), false)
+            let hint = if p <= 20 { " Plug in soon." } else { "" };
+            (format!("Stopped at {p}% battery. Your normal settings are back.{hint}"), false)
         }
         Event::UnknownCharge => (
             "Stopped because the battery level can't be read. Your normal settings are back.".into(),
@@ -69,6 +70,3 @@ pub fn describe(event: Event) -> (String, bool) {
         Event::Failed(e) => (format!("Stopped. {e}"), true),
     }
 }
-
-// The app promises a stop at 10%.
-const _: () = assert!(CUTOFF_PERCENT == 10);

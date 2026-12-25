@@ -2,7 +2,7 @@
 //! profile. Linux has one set of values instead of one per power source, so
 //! the boost sets the fast ones and keeps the others for later.
 
-use crate::core::{LogKind, Platform, Status, Store};
+use crate::core::{valid_stop, LogKind, Platform, Settings, Status, Store};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -513,6 +513,42 @@ pub fn new_file(name: &str, extension: &str) -> Result<(PathBuf, File), String> 
     Err("too many files with the same name".into())
 }
 
+/// This user's settings, in the usual place for them.
+fn settings_file() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+    Some(dir.join("fullcharge/settings"))
+}
+
+/// Anything missing or unreadable keeps its default.
+pub fn load_settings() -> Settings {
+    let text = settings_file().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+    parse_settings(&text)
+}
+
+fn parse_settings(text: &str) -> Settings {
+    let mut s = Settings::default();
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("stop_at", v)) => s.stop_at = v.parse().map_or(s.stop_at, valid_stop),
+            Some(("glass", v)) => s.glass = v == "true",
+            _ => {}
+        }
+    }
+    s
+}
+
+pub fn save_settings(s: Settings) -> Result<(), String> {
+    let path = settings_file().ok_or("there is no home folder")?;
+    let save = || -> std::io::Result<()> {
+        fs::create_dir_all(path.parent().unwrap_or(&path))?;
+        fs::write(&path, format!("stop_at={}\nglass={}\n", s.stop_at, s.glass))
+    };
+    save().map_err(|e| e.to_string())
+}
+
 /// Starts a program and cleans up after it without waiting here.
 fn launch(program: &str, args: &[&str]) {
     let child = Command::new(program)
@@ -623,6 +659,13 @@ mod tests {
         c.disable().unwrap();
         original(&root);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settings_ignore_nonsense() {
+        assert_eq!(parse_settings("stop_at=45\nglass=true"), Settings { stop_at: 45, glass: true });
+        assert_eq!(parse_settings("stop_at=3\nglass=what"), Settings::default());
+        assert_eq!(parse_settings("stop_at=900\nother"), Settings::default());
     }
 
     #[test]

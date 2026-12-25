@@ -1,8 +1,27 @@
 //! Decides when to change power settings and guarantees they can be put back.
 //! Nothing here knows about an operating system, so all of it is unit tested.
 
-/// On battery, the boost stops at this charge or below.
-pub const CUTOFF_PERCENT: u8 = 10;
+/// The lowest charge at which the boost may still stop. Below it a laptop
+/// could die before the settings are back.
+pub const MIN_STOP: u8 = 10;
+
+/// What the user can choose.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Settings {
+    /// On battery, the boost stops at this charge or below.
+    pub stop_at: u8,
+    pub glass: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { stop_at: MIN_STOP, glass: false }
+    }
+}
+
+pub fn valid_stop(percent: u8) -> u8 {
+    percent.clamp(MIN_STOP, 100)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LogKind {
@@ -70,7 +89,7 @@ pub trait Platform: Store {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Event {
-    /// Boost ended because the battery reached the cutoff.
+    /// Boost ended because the battery reached the chosen level.
     LowBattery(u8),
     /// Boost ended because the charge could no longer be read.
     UnknownCharge,
@@ -91,10 +110,11 @@ struct Active {
 pub struct Controller<P: Platform> {
     pub backend: P,
     active: Option<Active>,
+    stop_at: u8,
 }
 
 /// Why the boost may not run right now, if there is a reason.
-pub fn blocked(s: &Status) -> Option<String> {
+pub fn blocked(s: &Status, stop_at: u8) -> Option<String> {
     if !s.has_battery {
         return Some("No battery found. Fullcharge is only useful on a laptop.".into());
     }
@@ -102,17 +122,23 @@ pub fn blocked(s: &Status) -> Option<String> {
         return None;
     }
     match s.percent {
-        None => Some("The battery level can't be read, so the 10% stop would not work.".into()),
-        Some(p) if p <= CUTOFF_PERCENT => {
-            Some(format!("Battery is at {p}%. Plug in to charge above {CUTOFF_PERCENT}% first."))
-        }
+        None => Some("The battery level can't be read, so it could not turn off in time.".into()),
+        Some(p) if p <= stop_at => Some(if stop_at > MIN_STOP {
+            format!("Battery is at {p}%. Plug in, or choose less than {stop_at}% in Settings.")
+        } else {
+            format!("Battery is at {p}%. Plug in to charge above {stop_at}% first.")
+        }),
         Some(_) => None,
     }
 }
 
 impl<P: Platform> Controller<P> {
     pub fn new(backend: P) -> Self {
-        Self { backend, active: None }
+        Self { backend, active: None, stop_at: MIN_STOP }
+    }
+
+    pub fn set_stop_at(&mut self, percent: u8) {
+        self.stop_at = valid_stop(percent);
     }
 
     pub fn is_on(&self) -> bool {
@@ -144,7 +170,7 @@ impl<P: Platform> Controller<P> {
         if self.is_on() {
             return Ok(());
         }
-        if let Some(why) = blocked(status) {
+        if let Some(why) = blocked(status, self.stop_at) {
             return Err(why);
         }
         // Never overwrite a backup: it holds the user's real settings.
@@ -160,7 +186,7 @@ impl<P: Platform> Controller<P> {
     /// Called on every power event and every couple of seconds.
     pub fn tick(&mut self, status: &Status) -> Option<Event> {
         let active = self.active.as_ref()?;
-        if blocked(status).is_some() {
+        if blocked(status, self.stop_at).is_some() {
             if let Err(e) = self.disable() {
                 return Some(Event::Failed(e));
             }

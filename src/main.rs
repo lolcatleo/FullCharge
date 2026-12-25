@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! Fullcharge, created by lolcat.
 
+mod glass;
 mod theme;
 mod ui;
 

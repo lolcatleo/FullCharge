@@ -534,6 +534,20 @@ mod tests {
     }
 
     #[test]
+    fn stops_at_the_chosen_level() {
+        let mut c = Controller::new(laptop());
+        c.set_stop_at(40);
+        assert!(c.enable(&battery(40)).is_err());
+        c.enable(&battery(41)).unwrap();
+        assert_eq!(c.tick(&battery(41)), None);
+        assert_eq!(c.tick(&battery(40)), Some(Event::LowBattery(40)));
+        unchanged(&c.backend, &laptop());
+        // Never lower than the safe minimum.
+        c.set_stop_at(0);
+        assert!(c.enable(&battery(10)).is_err());
+    }
+
+    #[test]
     fn low_battery_is_fine_while_charging_but_not_after_unplugging() {
         let mut c = Controller::new(laptop());
         let charging = Status { plugged_in: true, ..battery(5) };

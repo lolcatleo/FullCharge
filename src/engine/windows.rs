@@ -21,6 +21,8 @@ enum Command {
     Disable,
     Enable,
     Quit,
+    /// Goes with the new percentage.
+    StopAt,
 }
 
 struct State {
@@ -103,6 +105,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_TIMER | WM_POWERBROADCAST => state.tick(),
             WM_COMMAND_FROM_UI if w == Command::Enable as usize => state.enable(),
             WM_COMMAND_FROM_UI if w == Command::Disable as usize => state.disable(),
+            WM_COMMAND_FROM_UI if w == Command::StopAt as usize => {
+                state.controller.set_stop_at(l as u8);
+                state.tick();
+            }
             WM_COMMAND_FROM_UI if w == Command::Quit as usize => {
                 // The UI thread checks the result once this thread is done.
                 let _ = state.controller.disable();
@@ -156,7 +162,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(repaint: impl Fn() + Send + 'static) -> Result<Self, String> {
+    pub fn start(stop_at: u8, repaint: impl Fn() + Send + 'static) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let for_thread = shared.clone();
         let (ready, started) = mpsc::channel();
@@ -169,6 +175,7 @@ impl Engine {
                     shared: for_thread,
                     repaint: Box::new(repaint),
                 };
+                state.controller.set_stop_at(stop_at);
                 match state.controller.recover() {
                     Ok(true) => state.notify(
                         "Fullcharge was closed unexpectedly last time. Your normal settings are back.",
@@ -207,9 +214,17 @@ impl Engine {
         }
     }
 
+    pub fn set_stop_at(&self, percent: u8) {
+        self.post(Command::StopAt, percent as isize);
+    }
+
     fn send(&self, c: Command) -> bool {
+        self.post(c, 0)
+    }
+
+    fn post(&self, c: Command, value: isize) -> bool {
         // SAFETY: posting to a window handle is safe even if it is gone.
-        unsafe { PostMessageW(self.window as HWND, WM_COMMAND_FROM_UI, c as usize, 0) != 0 }
+        unsafe { PostMessageW(self.window as HWND, WM_COMMAND_FROM_UI, c as usize, value) != 0 }
     }
 }
 

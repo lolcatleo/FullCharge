@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const FLAG: &str = "--helper";
 pub const ENABLE: &str = "enable";
 pub const DISABLE: &str = "disable";
+/// Followed by a space and the percentage to stop at.
+pub const STOP_AT: &str = "stop-at";
 /// Exit code when another copy holds the settings.
 pub const TAKEN: i32 = 3;
 
@@ -168,6 +170,12 @@ fn serve(controller: &mut Controller<Linux>) {
                 continue;
             }
         };
+        if let Some((STOP_AT, percent)) = command.split_once(' ') {
+            if let Ok(percent) = percent.parse() {
+                controller.set_stop_at(percent);
+            }
+            continue;
+        }
         let result = match command.as_str() {
             ENABLE => controller.enable(&linux::status()),
             DISABLE => controller.disable(),

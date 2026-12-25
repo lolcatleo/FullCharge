@@ -1,6 +1,8 @@
 //! The window. Compact, it shows one page at a time with tabs in the title
-//! bar. Expanded, it shows both pages side by side.
+//! bar. Expanded, it keeps Performance on the left and shows another page next
+//! to it.
 
+use crate::glass::{Glass, REGULAR};
 use crate::theme::{
     self, arc, body, cat_button, display, icon, mix, strong, stroke, Icon, Spring, WindowButton,
 };
@@ -11,7 +13,7 @@ use eframe::egui::{
 };
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
-use fullcharge::core::{blocked, LogKind, CUTOFF_PERCENT};
+use fullcharge::core::{blocked, LogKind, Settings, MIN_STOP};
 use fullcharge::engine::{Engine, LogLine, Snapshot};
 use fullcharge::platform;
 
@@ -20,7 +22,13 @@ const PAGE: egui::Vec2 = vec2(400.0, 640.0);
 const BAR: f32 = 52.0;
 const MARGIN: f32 = 24.0;
 const INNER: f32 = PAGE.x - 2.0 * MARGIN;
-const TABS: [(&str, &str); 2] = [("tab-performance", "Performance"), ("tab-restore", "Restore")];
+const TABS: [(&str, &str); 3] =
+    [("tab-performance", "Performance"), ("tab-restore", "Restore"), ("tab-settings", "Settings")];
+const RESTORE: usize = 1;
+/// At this charge the ring turns red, whatever level the user chose.
+const LOW: u8 = 10;
+/// The slider for the turn-off level moves in steps of this many percent.
+const STEP: u8 = 5;
 
 const RISKS: [(Icon, &str, &str); 5] = [
     (Icon::Clock, "Shorter battery life", "The charge drops much faster than usual."),
@@ -52,9 +60,11 @@ pub fn run() -> Result<(), String> {
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let window = frame::handle(cc);
             let ctx = cc.egui_ctx.clone();
-            let engine = Engine::start(move || ctx.request_repaint())?;
+            let settings = platform::load_settings();
+            let engine = Engine::start(settings.stop_at, move || ctx.request_repaint())?;
+            let glass = Glass::new(cc.gl.as_ref());
             let rounded = frame::round_corners(window);
-            Ok(Box::new(App::new(engine, window, rounded, platform::animations_enabled())))
+            Ok(Box::new(App::new(engine, settings, glass, window, rounded, platform::animations_enabled())))
         }),
     )
     .map_err(|e| e.to_string())
@@ -116,6 +126,12 @@ mod frame {
 
 struct App {
     engine: Engine,
+    settings: Settings,
+    /// The turn-off level under the pointer while it is dragged.
+    dragged: Option<u8>,
+    /// Why the last change to the settings was not saved.
+    unsaved: Option<String>,
+    glass: Glass,
     window: isize,
     /// Windows 11 rounds the window. Elsewhere it needs a line around it.
     rounded: bool,
@@ -129,10 +145,12 @@ struct App {
     /// False when animations are off in the system settings.
     motion: bool,
     tab: usize,
+    /// The page on the right of the expanded window.
+    side: usize,
     expanded: bool,
-    /// Which page is in view: 0, 1, or in between while sliding.
+    /// Which page is in view: a whole number, or in between while sliding.
     page: Spring,
-    /// 0 when compact, 1 when both pages are side by side.
+    /// 0 when compact, 1 when two pages are side by side.
     wide: Spring,
     /// False while drawing something that can be seen but not used.
     interactive: bool,
@@ -145,10 +163,12 @@ struct Look {
     fill: Color32,
     text: Color32,
     icon: Option<Icon>,
+    /// How much of the fill is left with the glass theme: 1 for all of it.
+    solid: f32,
 }
 
-const PROMINENT: Look = Look { fill: theme::ACCENT, text: theme::ON_ACCENT, icon: None };
-const QUIET: Look = Look { fill: theme::FILL_STRONG, text: theme::TEXT, icon: None };
+const PROMINENT: Look = Look { fill: theme::ACCENT, text: theme::ON_ACCENT, icon: None, solid: 1.0 };
+const QUIET: Look = Look { fill: theme::FILL_STRONG, text: theme::TEXT, icon: None, solid: 0.0 };
 
 /// Where a page is while it slides.
 #[derive(Clone, Copy)]
@@ -176,7 +196,8 @@ impl eframe::App for App {
         let seconds = if self.asking { theme::ENTER } else { theme::EXIT };
         let sheet = self.transition(ctx, "sheet", self.asking, seconds);
         let dt = ctx.input(|i| i.stable_dt);
-        let (page, wide) = (self.tab as f32, if self.expanded { 1.0 } else { 0.0 });
+        let page = if self.expanded { self.side } else { self.tab } as f32;
+        let wide = if self.expanded { 1.0 } else { 0.0 };
         if !self.motion {
             self.page = Spring { at: page, speed: 0.0 };
             self.wide = Spring { at: wide, speed: 0.0 };
@@ -185,6 +206,9 @@ impl eframe::App for App {
         }
         let panel = egui::Frame::new().fill(theme::BACKGROUND);
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
+            if self.settings.glass {
+                backdrop(ui.painter(), ui.max_rect(), self.transition(ctx, "backdrop", snap.on, theme::POWER_UP));
+            }
             // Nothing behind the warning can be clicked or tabbed to.
             self.interactive = !self.asking;
             self.title_bar(ui);
@@ -204,9 +228,16 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn new(engine: Engine, window: isize, rounded: bool, motion: bool) -> Self {
+    fn new(
+        engine: Engine, mut settings: Settings, glass: Glass, window: isize, rounded: bool, motion: bool,
+    ) -> Self {
+        settings.glass &= glass.is_supported();
         Self {
             engine,
+            settings,
+            dragged: None,
+            unsaved: None,
+            glass,
             window,
             rounded,
             fitted: false,
@@ -215,6 +246,7 @@ impl App {
             focus: None,
             motion,
             tab: 0,
+            side: RESTORE,
             expanded: false,
             page: Spring { at: 0.0, speed: 0.0 },
             wide: Spring { at: 0.0, speed: 0.0 },
@@ -252,7 +284,21 @@ impl App {
         let height = (PAGE.y * scale).floor();
         if frame::resize(ctx, self.window, PAGE.x * pages * scale, height) {
             self.expanded = !self.expanded;
+            // Keep the page in view, whichever way the window changes.
+            if self.expanded && self.tab > 0 {
+                self.side = self.tab;
+            }
             ctx.request_repaint();
+        }
+    }
+
+    /// Shows a page: in the right half when expanded.
+    fn open(&mut self, page: usize) {
+        if !self.expanded {
+            self.tab = page;
+        } else if page > 0 {
+            self.side = page;
+            self.tab = if self.tab > 0 { page } else { 0 };
         }
     }
 
@@ -269,47 +315,60 @@ impl App {
         let wide = self.wide.at.clamp(0.0, 1.0);
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(wide);
-        painter.text(bar.center(), Align2::CENTER_CENTER, "Fullcharge", strong(14.0), theme::TEXT);
-        if !self.expanded {
-            ui.scope(|ui| {
-                ui.multiply_opacity(1.0 - wide);
-                self.tabs(ui);
-            });
-        }
+        let title = pos2(PAGE.x / 2.0, bar.center().y);
+        painter.text(title, Align2::CENTER_CENTER, "Fullcharge", strong(14.0), theme::TEXT);
+        self.tabs(ui);
     }
 
     fn tabs(&mut self, ui: &mut Ui) {
-        let track = Rect::from_center_size(pos2(PAGE.x / 2.0, BAR / 2.0), vec2(200.0, 32.0));
+        // Expanded, the left half always shows the first page.
+        let first = usize::from(self.expanded);
+        let shown = &TABS[first..];
+        let track = if self.expanded {
+            Rect::from_center_size(pos2(PAGE.x * 1.5, BAR / 2.0), vec2(200.0, 32.0))
+        } else {
+            Rect::from_min_size(pos2(96.0, BAR / 2.0 - 16.0), vec2(288.0, 32.0))
+        };
         let painter = ui.painter().clone();
-        painter.rect_filled(track, 16.0, theme::FILL);
-        let width = (track.width() - 4.0) / TABS.len() as f32;
+        let pointer = ui.ctx().pointer_hover_pos().unwrap_or(track.center());
+        if self.settings.glass {
+            let light = if self.interactive && track.contains(pointer) { 0.6 } else { 0.0 };
+            self.glass.paint(&painter, track, 16.0, REGULAR, (pointer, light));
+        } else {
+            painter.rect_filled(track, 16.0, theme::FILL);
+        }
+        let width = (track.width() - 4.0) / shown.len() as f32;
         // The thumb follows the pages and stretches with their speed.
         let stretch = (self.page.speed.abs() * 3.0).min(18.0);
-        let left = track.left() + 2.0 + self.page.at * width - stretch / 2.0;
+        let at = self.page.at.max(first as f32) - first as f32;
+        let left = track.left() + 2.0 + at * width - stretch / 2.0;
         let thumb = Rect::from_min_size(pos2(left, track.top() + 2.0), vec2(width + stretch, 28.0));
-        painter.rect_filled(thumb.intersect(track.shrink(2.0)), 14.0, theme::SELECTED);
+        let color = if self.settings.glass { Color32::from_white_alpha(34) } else { theme::SELECTED };
+        painter.rect_filled(thumb.intersect(track.shrink(2.0)), 14.0, color);
 
-        let keys = ui.input(|i| {
-            let pressed = |key| i.modifiers.command && i.key_pressed(key);
-            if pressed(Key::Num1) { Some(0) } else { pressed(Key::Num2).then_some(1) }
-        });
-        if let (Some(tab), true) = (keys, self.interactive) {
-            self.tab = tab;
+        let keys = [Key::Num1, Key::Num2, Key::Num3];
+        let key = ui.input(|i| keys.iter().position(|k| i.modifiers.command && i.key_pressed(*k)));
+        if let (Some(page), true) = (key, self.interactive) {
+            self.open(page);
         }
-        for (i, (id, label)) in TABS.into_iter().enumerate() {
+        for (i, (id, label)) in shown.iter().copied().enumerate() {
+            let page = i + first;
             let at = pos2(track.left() + 2.0 + i as f32 * width, track.top() - 4.0);
             let rect = Rect::from_min_size(at, vec2(width, 40.0));
             let response = self.clickable(ui, id, rect.shrink2(vec2(0.0, 6.0)), 14.0, true);
-            let (interactive, selected) = (self.interactive, self.tab == i);
+            let current = if self.expanded { self.side } else { self.tab };
+            let (interactive, selected) = (self.interactive, current == page);
             response.widget_info(|| {
                 WidgetInfo::selected(WidgetType::SelectableLabel, interactive, selected, label)
             });
             if response.clicked() {
-                self.tab = i;
+                self.open(page);
             }
-            let near = (1.0 - (i as f32 - self.page.at).abs()).clamp(0.0, 1.0);
+            let near = (1.0 - (page as f32 - self.page.at).abs()).clamp(0.0, 1.0);
             let hover = self.hover(ui, id, &response);
-            let color = mix(theme::TEXT_MUTED, theme::TEXT, near.max(hover));
+            // On glass the background varies, so labels stay brighter.
+            let resting = if self.settings.glass { theme::TEXT } else { theme::TEXT_MUTED };
+            let color = mix(resting, theme::TEXT, near.max(hover));
             painter.text(rect.center(), Align2::CENTER_CENTER, label, strong(13.0), color);
         }
     }
@@ -320,7 +379,7 @@ impl App {
         let zoom = if self.expanded {
             (WindowButton::Collapse, "Show one page", theme::ACCENT)
         } else {
-            (WindowButton::Expand, "Show both pages", theme::ACCENT)
+            (WindowButton::Expand, "Show two pages", theme::ACCENT)
         };
         let buttons = [
             ("window-close", WindowButton::Close, "Close and restore settings", theme::CLOSE),
@@ -355,17 +414,30 @@ impl App {
     fn pages(&mut self, ui: &mut Ui, snap: &Snapshot) {
         let wide = self.wide.at;
         for i in 0..TABS.len() {
-            let place = Place {
-                left: i as f32 * PAGE.x * wide,
-                slide: (i as f32 - self.page.at) * PAGE.x * (1.0 - wide),
+            let away = (i as f32 - self.page.at) * PAGE.x;
+            let place = if i == 0 {
+                Place { left: 0.0, slide: away * (1.0 - wide) }
+            } else {
+                Place { left: PAGE.x * wide, slide: away }
             };
             if place.slide.abs() >= PAGE.x - 1.0 {
                 continue;
             }
-            self.interactive = !self.asking && (self.expanded || self.tab == i);
+            self.interactive = !self.asking
+                && if self.expanded { i == 0 || self.side == i } else { self.tab == i };
             ui.scope(|ui| {
                 ui.multiply_opacity((1.0 - place.slide.abs() / PAGE.x * 1.4).clamp(0.0, 1.0));
-                if i == 0 { self.performance(ui, snap, place) } else { self.restore(ui, snap, place) }
+                if i > 0 {
+                    // Slides under the edge of the left half, not over it.
+                    let mut clip = ui.clip_rect();
+                    clip.min.x = clip.min.x.max(place.left);
+                    ui.set_clip_rect(clip);
+                }
+                match i {
+                    0 => self.performance(ui, snap, place),
+                    RESTORE => self.restore(ui, snap, place),
+                    _ => self.settings_page(ui, snap, place),
+                }
             });
         }
         let line = theme::FILL.gamma_multiply(wide.clamp(0.0, 1.0));
@@ -382,12 +454,16 @@ impl App {
         let on = self.transition(&ctx, "on", snap.on, theme::POWER_UP);
         self.cat(&ctx, &painter, pos2(PAGE.x / 2.0 + place.x(1.0), 188.0), snap, on);
 
-        let why = blocked(&snap.status).filter(|_| !snap.on);
+        let why = blocked(&snap.status, self.settings.stop_at).filter(|_| !snap.on);
         let status = &snap.status;
         let (title, detail) = if snap.on && status.plugged_in {
-            ("Full performance is ready", "It stays on when you unplug.".to_string())
+            if self.settings.stop_at == 100 {
+                ("Full performance is on", "It turns off when you unplug.".to_string())
+            } else {
+                ("Full performance is ready", "It stays on when you unplug.".to_string())
+            }
         } else if snap.on {
-            ("Full performance is on", format!("It turns off at {CUTOFF_PERCENT}% battery."))
+            ("Full performance is on", format!("It turns off at {}% battery.", self.settings.stop_at))
         } else if !status.has_battery {
             ("No battery", String::new())
         } else if status.plugged_in {
@@ -431,6 +507,7 @@ impl App {
             fill: mix(PROMINENT.fill, QUIET.fill, on),
             text: mix(PROMINENT.text, QUIET.text, on),
             icon: None,
+            solid: 1.0 - on,
         };
         let rect = Rect::from_min_size(pos2(MARGIN + place.x(1.2), 394.0), vec2(INNER, 44.0));
         if self.button(ui, "main", rect, label, look, !snap.busy && why.is_none()).clicked() {
@@ -445,6 +522,13 @@ impl App {
         self.details(ui, &painter, snap, place.x(1.3));
     }
 
+    /// The background of rows and other content. Never glass: it has to be
+    /// easy to read.
+    fn group(&self, painter: &Painter, rect: Rect) {
+        let fill = if self.settings.glass { theme::GROUP.gamma_multiply(0.80) } else { theme::GROUP };
+        painter.rect_filled(rect, 18.0, fill);
+    }
+
     fn details(&mut self, ui: &mut Ui, painter: &Painter, snap: &Snapshot, x: f32) {
         const ROW: f32 = 44.0;
         const PAD: f32 = 16.0;
@@ -454,14 +538,14 @@ impl App {
             (false, None) => "Battery".to_string(),
         };
         let plan = snap.plan.clone().unwrap_or_else(|| "Unknown".into());
-        let settings = if snap.on {
+        let changes = if snap.on {
             format!("{} of {} in place", snap.matched.done, snap.matched.total)
         } else {
-            "Original".to_string()
+            "None".to_string()
         };
         let group = Rect::from_min_size(pos2(MARGIN + x, 458.0), vec2(INNER, 3.0 * ROW));
-        painter.rect_filled(group, 18.0, theme::GROUP);
-        let rows = [("Power", power), (platform::PLAN_LABEL, plan), ("Settings", settings)];
+        self.group(painter, group);
+        let rows = [("Power", power), (platform::PLAN_LABEL, plan), ("Changes", changes)];
         for (i, (name, value)) in rows.into_iter().enumerate() {
             let row = Rect::from_min_size(group.min + vec2(0.0, i as f32 * ROW), vec2(INNER, ROW));
             let y = row.center().y;
@@ -483,7 +567,7 @@ impl App {
                 let chevron = vec![tip + vec2(-4.5, -4.5), tip, tip + vec2(-4.5, 4.5)];
                 painter.add(PathShape::line(chevron, stroke(1.8, color)));
                 if response.clicked() {
-                    self.tab = 1;
+                    self.open(RESTORE);
                 }
             } else {
                 describe(ui, name, row, format!("{name}: {value}"));
@@ -555,7 +639,7 @@ impl App {
     fn log(&mut self, ui: &mut Ui, snap: &Snapshot, x: f32) {
         let group = Rect::from_min_size(pos2(MARGIN + x, 262.0), vec2(INNER, 328.0));
         let painter = ui.painter();
-        painter.rect_filled(group, 18.0, theme::GROUP);
+        self.group(painter, group);
         if snap.log.is_empty() {
             let c = group.center();
             painter.text(
@@ -571,7 +655,7 @@ impl App {
         let goal = if snap.log.is_empty() { 0.0 } else { snap.log.len() as f32 + FADE };
         if !self.motion || self.log_shown > goal {
             self.log_shown = goal;
-        } else if self.log_shown < goal && (self.tab == 1 || self.expanded) {
+        } else if self.log_shown < goal && (if self.expanded { self.side } else { self.tab }) == RESTORE {
             let speed = ((goal - self.log_shown) * 3.0).max(16.0);
             self.log_shown = (self.log_shown + speed * ui.input(|i| i.stable_dt).min(0.05)).min(goal);
             ui.ctx().request_repaint();
@@ -595,6 +679,141 @@ impl App {
                     }
                 });
         });
+    }
+
+    /// The two things that can be set. Changes are saved right away.
+    fn settings_page(&mut self, ui: &mut Ui, snap: &Snapshot, place: Place) {
+        let painter = ui.painter().clone();
+        let x = MARGIN + place.x(1.0);
+        let group = Rect::from_min_size(pos2(x, 72.0), vec2(INNER, 178.0));
+        self.group(&painter, group);
+        let left = group.left() + 16.0;
+        let right = group.right() - 16.0;
+        let stop_at = self.dragged.unwrap_or(self.settings.stop_at);
+        painter.text(pos2(left, 100.0), Align2::LEFT_CENTER, "Turn off at", strong(16.0), theme::TEXT);
+        painter.text(pos2(right, 100.0), Align2::RIGHT_CENTER, format!("{stop_at}%"), display(24.0), theme::TEXT);
+        let track = Rect::from_min_max(pos2(left, 128.0), pos2(right, 160.0));
+        self.stop_slider(ui, track);
+        for (at, align, text) in [
+            (left, Align2::LEFT_CENTER, format!("{MIN_STOP}%")),
+            (right, Align2::RIGHT_CENTER, "100%".to_string()),
+        ] {
+            painter.text(pos2(at, 172.0), align, text, body(12.0), theme::TEXT_MUTED);
+        }
+        let status = &snap.status;
+        let on_battery = status.has_battery && !status.plugged_in;
+        let effect = match status.percent {
+            _ if stop_at == 100 => "Turns off and restores all settings as soon as you unplug.".to_string(),
+            Some(p) if on_battery && p <= stop_at => {
+                format!("Your battery is at {p}%, so full performance stays off until you plug in.")
+            }
+            _ => format!("When your battery drops to {stop_at}%, full performance turns off and all settings are restored."),
+        };
+        let galley = limited(&painter, &effect, 13.0, theme::TEXT_MUTED, INNER - 32.0, 2);
+        painter.galley(pos2(left, 196.0), galley, theme::TEXT_MUTED);
+        describe(ui, "stop-effect", Rect::from_min_max(pos2(left, 192.0), group.max), effect);
+
+        let x = MARGIN + place.x(1.15);
+        let row = Rect::from_min_size(pos2(x, 266.0), vec2(INNER, 76.0));
+        self.group(&painter, row);
+        let supported = self.glass.is_supported();
+        let detail = if supported {
+            "See-through tabs and buttons"
+        } else {
+            "Not available on this graphics driver"
+        };
+        let left = row.left() + 16.0;
+        let color = if supported { theme::TEXT } else { theme::TEXT_MUTED };
+        painter.text(pos2(left, 293.0), Align2::LEFT_CENTER, "Liquid Glass", strong(16.0), color);
+        painter.text(pos2(left, 316.0), Align2::LEFT_CENTER, detail, body(13.0), theme::TEXT_MUTED);
+        if self.switch(ui, "glass", row, "Liquid Glass", self.settings.glass, supported) {
+            self.settings.glass = !self.settings.glass;
+            self.save_settings();
+        }
+        if let Some(e) = &self.unsaved {
+            let text = format!("This works for now but could not be saved: {e}");
+            let galley = limited(&painter, &text, 13.0, theme::DANGER, INNER - 32.0, 3);
+            painter.galley(pos2(left, 358.0), galley, theme::DANGER);
+        }
+    }
+
+    fn save_settings(&mut self) {
+        self.unsaved = platform::save_settings(self.settings).err();
+    }
+
+    /// Drag, click, or use the arrow keys. It takes effect on release, so
+    /// passing the current charge on the way changes nothing.
+    fn stop_slider(&mut self, ui: &mut Ui, track: Rect) {
+        const KNOB: f32 = 13.0;
+        let (low, high) = (f32::from(MIN_STOP), 100.0);
+        let from = track.left() + KNOB;
+        let length = track.width() - 2.0 * KNOB;
+        let sense = if self.interactive { Sense::click_and_drag() } else { Sense::hover() };
+        let response = ui.interact(track, Id::new("stop-at"), sense);
+        let mut value = self.dragged.unwrap_or(self.settings.stop_at);
+        let mut finished = false;
+        if response.is_pointer_button_down_on() || response.clicked() || response.drag_stopped() {
+            if let Some(p) = response.interact_pointer_pos() {
+                let raw = low + ((p.x - from) / length).clamp(0.0, 1.0) * (high - low);
+                value = (raw / f32::from(STEP)).round() as u8 * STEP;
+                self.dragged = Some(value);
+            }
+            finished = response.clicked() || response.drag_stopped();
+        } else if self.dragged.is_some() {
+            // Released without any movement or click.
+            finished = true;
+        }
+        if response.has_focus() {
+            let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(response.id, arrows));
+            let (up, down) = ui.input(|i| {
+                let any = |keys: [Key; 2]| keys.iter().any(|k| i.key_pressed(*k));
+                (any([Key::ArrowRight, Key::ArrowUp]), any([Key::ArrowLeft, Key::ArrowDown]))
+            });
+            if up || down {
+                value = if up { value + STEP } else { value - STEP };
+                finished = true;
+            }
+        }
+        value = value.clamp(MIN_STOP, 100);
+        response.widget_info(|| WidgetInfo::slider(self.interactive, f64::from(value), "Turn off at, percent"));
+        if finished {
+            self.dragged = None;
+            if value != self.settings.stop_at {
+                self.settings.stop_at = value;
+                self.engine.set_stop_at(value);
+                self.save_settings();
+            }
+        }
+
+        let seconds = if self.motion { theme::FAST } else { 0.0 };
+        let shown = ui.ctx().animate_value_with_time(Id::new("stop-knob"), f32::from(value), seconds);
+        let down = self.transition(ui.ctx(), "stop-down", response.is_pointer_button_down_on(), theme::FAST);
+        let knob = pos2(from + (shown - low) / (high - low) * length, track.center().y);
+        let painter = ui.painter();
+        let line = Rect::from_center_size(track.center(), vec2(track.width(), 6.0));
+        painter.rect_filled(line, 3.0, theme::FILL_STRONG);
+        painter.rect_filled(Rect::from_min_max(line.min, pos2(knob.x, line.bottom())), 3.0, theme::ACCENT);
+        painter.circle_filled(knob + vec2(0.0, 1.5), KNOB, Color32::from_black_alpha(70));
+        painter.circle_filled(knob, KNOB + 1.5 * down, Color32::WHITE);
+        if response.has_focus() {
+            painter.circle_stroke(knob, KNOB + 3.5, stroke(3.0, theme::FOCUS));
+        }
+    }
+
+    /// A row with a switch at its right end. True when it was used.
+    fn switch(&mut self, ui: &mut Ui, id: &'static str, row: Rect, label: &str, on: bool, enabled: bool) -> bool {
+        let response = self.clickable(ui, id, row, 18.0, enabled);
+        response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, label));
+        let t = self.transition(ui.ctx(), &format!("{id}-switch"), on, theme::EXIT);
+        let base = Rect::from_center_size(pos2(row.right() - 16.0 - 25.0, row.center().y), vec2(50.0, 30.0));
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity(if enabled { 1.0 } else { 0.4 });
+        painter.rect_filled(base, 15.0, mix(theme::FILL_STRONG, theme::ACCENT, t));
+        let knob = pos2(base.left() + 15.0 + 20.0 * easing::cubic_in_out(t), base.center().y);
+        painter.circle_filled(knob + vec2(0.0, 1.0), 13.0, Color32::from_black_alpha(60));
+        painter.circle_filled(knob, 13.0, Color32::WHITE);
+        response.clicked()
     }
 
     /// The battery ring. `on` moves the ears, the eyes and the color.
@@ -637,8 +856,8 @@ impl App {
         painter.circle_filled(c, R + 7.0, theme::BACKGROUND);
         arc(painter, c, R, 1.0, 12.0, theme::FILL);
         arc(painter, c, R, level, 12.0, color);
-        // The 10% stop.
-        let a = CUTOFF_PERCENT as f32 / 100.0 * TAU;
+        // Where it turns off.
+        let a = f32::from(self.dragged.unwrap_or(self.settings.stop_at)) / 100.0 * TAU;
         let dir = vec2(a.sin(), -a.cos());
         painter.line_segment([c + dir * (R - 12.0), c + dir * (R + 7.0)], stroke(2.5, theme::TEXT));
 
@@ -806,7 +1025,14 @@ impl App {
         let text = mix(theme::TEXT_MUTED, look.text, live);
         let painter = ui.painter();
         // The shape gives a little under the pointer. The click area stays.
-        painter.rect_filled(rect.shrink2(vec2(3.0, 1.0) * press), radius, fill);
+        let shape = rect.shrink2(vec2(3.0, 1.0) * press);
+        if self.settings.glass {
+            let light = ui.ctx().pointer_hover_pos().unwrap_or(rect.center());
+            self.glass.paint(painter, shape, radius, REGULAR, (light, hover));
+            painter.rect_filled(shape, radius, fill.gamma_multiply(look.solid * live));
+        } else {
+            painter.rect_filled(shape, radius, fill);
+        }
         let size = if rect.height() < 40.0 { 13.0 } else { 15.0 };
         let galley = painter.layout_no_wrap(label.into(), strong(size), text);
         let mark = if look.icon.is_some() { 22.0 } else { 0.0 };
@@ -821,7 +1047,38 @@ impl App {
 }
 
 fn is_low(snap: &Snapshot) -> bool {
-    !snap.status.plugged_in && snap.status.percent.is_some_and(|p| p <= CUTOFF_PERCENT)
+    !snap.status.plugged_in && snap.status.percent.is_some_and(|p| p <= LOW)
+}
+
+/// Soft colors behind everything, which give the glass something to bend.
+fn backdrop(painter: &Painter, window: Rect, on: f32) {
+    let glow = |center: Pos2, radius: f32, color: Color32| {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, color);
+        const EDGE: u32 = 48;
+        // Two rings, so the light falls off softly instead of in a cone.
+        for (r, strength) in [(0.45, 0.42), (1.0, 0.0)] {
+            for i in 0..EDGE {
+                let a = i as f32 / EDGE as f32 * TAU;
+                let at = center + vec2(a.cos(), a.sin()) * radius * r;
+                mesh.colored_vertex(at, color.gamma_multiply(strength));
+            }
+        }
+        for i in 0..EDGE {
+            let next = (i + 1) % EDGE;
+            let (a, b, c, d) = (1 + i, 1 + next, 1 + EDGE + i, 1 + EDGE + next);
+            mesh.add_triangle(0, a, b);
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, c, d);
+        }
+        painter.add(Shape::mesh(mesh));
+    };
+    let calm = Color32::from_rgb(0x3A, 0x5B, 0x9C);
+    let lively = Color32::from_rgb(0x1F, 0xA8, 0x55);
+    let (w, h) = (window.width(), window.height());
+    glow(pos2(w * 0.62, 10.0), 300.0, mix(calm, lively, on).gamma_multiply(0.60));
+    glow(pos2(20.0, h * 0.62), 280.0, Color32::from_rgb(0x5E, 0x3C, 0x99).gamma_multiply(0.75));
+    glow(pos2(w - 10.0, h * 0.55), 260.0, Color32::from_rgb(0x14, 0x7C, 0x8C).gamma_multiply(0.75));
 }
 
 /// One log entry. `t` is how far it has faded and slid in.

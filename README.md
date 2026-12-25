@@ -5,6 +5,8 @@ Created by lolcat.
 
 ![Performance and Restore side by side](docs/expanded.png)
 
+![The Liquid Glass theme with the Settings tab](docs/liquid-glass.png)
+
 *Preview images use example data.*
 
 ## Download
@@ -27,6 +29,15 @@ it to the app menu. It needs polkit (`pkexec`) to ask for the admin password.
   battery out sooner. A weak battery can cut out, so save your work.
 - It changes power settings, and the registry on Windows. It backs up your settings first.
 - Keep the app open while you use it. Closing it restores your settings.
+
+## Settings
+
+- **Turn off at:** the battery level, from 10% to 100%, at which full performance
+  turns off and all settings are restored. At 100% it turns off as soon as you unplug.
+- **Liquid Glass:** see-through tabs and buttons. Off at first.
+
+They are kept in `HKLM\SOFTWARE\lolcat\Fullcharge` on Windows and in
+`~/.config/fullcharge/settings` on Linux.
 
 ## What it changes on Windows
 
@@ -91,7 +102,7 @@ On Linux:
 ## When it puts everything back
 
 - You press Turn off, press Restore original settings, or close the window (minimizing keeps it on).
-- The battery reaches 10% while unplugged.
+- The battery drops to the level you chose while unplugged. It starts out at 10%.
 - You shut down, restart or sign out.
 - After a crash or power cut: on Windows, the next time you open the app. On Linux, a
   restart resets most of it, and Restore brings back the rest.
@@ -111,9 +122,10 @@ Building for Windows on Linux needs the `gcc-mingw-w64-x86-64` package.
 
 ## Design
 
-Colors, fonts, icons and motion live in `src/theme.rs`, the window in `src/ui.rs`.
+Colors, fonts, icons and motion live in `src/theme.rs`, the glass in `src/glass.rs`,
+the window in `src/ui.rs`.
 The look follows Apple's Human Interface Guidelines. The font is Inter, under the SIL Open Font License
 (see `assets/fonts`).
 
 Window: drag the title bar to move it. Double-click it, or use the green cat, to
-show both pages side by side. Ctrl+1 and Ctrl+2 switch tabs.
+show two pages side by side. Ctrl+1, Ctrl+2 and Ctrl+3 switch tabs.
