@@ -67,15 +67,6 @@ pub trait Platform: Store {
     fn matters(change: &Self::Change) -> bool;
     /// True for changes that make a difference by themselves.
     fn is_main(change: &Self::Change) -> bool;
-    /// True for changes that only work after a restart. They stay through one,
-    /// until the boost is turned off.
-    fn outlasts(_: &Self::Change) -> bool {
-        false
-    }
-    /// Whether two changes are about the same value.
-    fn same_place(_: &Self::Change, _: &Self::Change) -> bool {
-        false
-    }
     /// Whether the new value is in place now.
     fn in_effect(&self, change: &Self::Change) -> bool;
     /// Whether someone else changed the value since, so it has to stay.
@@ -124,7 +115,6 @@ pub struct Controller<P: Platform> {
     pub backend: P,
     active: Option<Active>,
     stop_at: u8,
-    needs_restart: bool,
 }
 
 /// Why the boost may not run right now, if there is a reason.
@@ -148,7 +138,7 @@ pub fn blocked(s: &Status, stop_at: u8) -> Option<String> {
 
 impl<P: Platform> Controller<P> {
     pub fn new(backend: P) -> Self {
-        Self { backend, active: None, stop_at: MIN_STOP, needs_restart: false }
+        Self { backend, active: None, stop_at: MIN_STOP }
     }
 
     pub fn set_stop_at(&mut self, percent: u8) {
@@ -170,22 +160,14 @@ impl<P: Platform> Controller<P> {
         self.active.as_ref().map(|a| a.matched).unwrap_or_default()
     }
 
-    /// Whether the last start added changes that wait for a restart.
-    pub fn needs_restart(&self) -> bool {
-        self.needs_restart
-    }
-
     /// Undoes changes left by a crash or power cut. True if there were any.
-    /// Those that wait for a restart stay.
     pub fn recover(&mut self) -> Result<bool, String> {
-        let Some(text) = self.backend.load_backup()? else { return Ok(false) };
-        let left = self.backend.decode(&text)?;
-        if !left.is_empty() && left.iter().all(P::outlasts) {
-            return Ok(false);
+        let found = self.backend.load_backup()?.is_some();
+        if found {
+            self.backend.log(LogKind::Info, "Found changes from an earlier run".into());
+            self.restore()?;
         }
-        self.backend.log(LogKind::Info, "Found changes from an earlier run".into());
-        self.restore(true)?;
-        Ok(true)
+        Ok(found)
     }
 
     pub fn enable(&mut self, status: &Status) -> Result<(), String> {
@@ -202,13 +184,7 @@ impl<P: Platform> Controller<P> {
 
     pub fn disable(&mut self) -> Result<(), String> {
         self.active = None;
-        self.restore(false)
-    }
-
-    /// For a shutdown or restart: undoes all but the changes that need it.
-    pub fn pause(&mut self) -> Result<(), String> {
-        self.active = None;
-        self.restore(true)
+        self.restore()
     }
 
     /// Called on every power event and every couple of seconds.
@@ -232,13 +208,7 @@ impl<P: Platform> Controller<P> {
 
     fn apply(&mut self) -> Result<(), String> {
         let context = self.backend.context();
-        let mut changes = self.backend.plan()?;
-        // Changes that stayed through a restart keep their first originals.
-        if let Some(text) = self.backend.load_backup()? {
-            let kept = self.backend.decode(&text)?;
-            changes.retain(|c| !kept.iter().any(|k| P::same_place(c, k)));
-            changes.extend(kept);
-        }
+        let changes = self.backend.plan()?;
         if !changes.iter().any(P::is_main) {
             return Err("This PC doesn't share any power settings that can be changed.".into());
         }
@@ -253,10 +223,7 @@ impl<P: Platform> Controller<P> {
             Err(e) => self.backend.log(LogKind::Failed, format!("Could not save a readable copy: {e}")),
         }
 
-        let (todo, same): (Vec<_>, Vec<_>) =
-            changes.iter().partition(|c| P::matters(c) && !self.backend.in_effect(c));
-        self.needs_restart = todo.iter().any(|c| P::outlasts(c));
-        for c in todo {
+        for c in changes.iter().filter(|c| P::matters(c)) {
             let result = self.backend.write(c, true);
             let (kind, text) = self.backend.wording(c);
             match result {
@@ -265,8 +232,9 @@ impl<P: Platform> Controller<P> {
                 Err(e) => self.backend.log(LogKind::Failed, format!("{text}: {e}")),
             }
         }
-        if !same.is_empty() {
-            self.backend.log(LogKind::Info, format!("{} more were already right", same.len()));
+        let same = changes.iter().filter(|c| !P::matters(c)).count();
+        if same > 0 {
+            self.backend.log(LogKind::Info, format!("{same} more were already right"));
         }
         let committed = self.backend.commit();
 
@@ -279,7 +247,7 @@ impl<P: Platform> Controller<P> {
             Ok(()) => None,
         } {
             self.backend.log(LogKind::Failed, e.clone());
-            self.restore(false)?;
+            self.restore()?;
             return Err(e);
         }
         self.backend.log(LogKind::Info, format!("Done: {done} of {} in place", changes.len()));
@@ -289,13 +257,10 @@ impl<P: Platform> Controller<P> {
 
     /// Puts back every value that is still the one we wrote, last one first. A
     /// value changed since then was changed by the user, so it stays. The
-    /// backup is only deleted once everything is back. With `keep`, changes that
-    /// wait for a restart stay, and so does their part of the backup.
-    fn restore(&mut self, keep: bool) -> Result<(), String> {
+    /// backup is only deleted once everything is back.
+    fn restore(&mut self) -> Result<(), String> {
         let Some(text) = self.backend.load_backup()? else { return Ok(()) };
         let changes = self.backend.decode(&text)?;
-        let (kept, changes): (Vec<_>, Vec<_>) =
-            changes.into_iter().partition(|c| keep && P::outlasts(c) && P::matters(c));
         self.backend.log(LogKind::Info, "Putting your original settings back".into());
         let mut first_error = None;
         let mut restored = 0;
@@ -322,11 +287,7 @@ impl<P: Platform> Controller<P> {
         match first_error {
             Some(e) => Err(format!("Some settings could not be put back: {e}")),
             None => {
-                if kept.is_empty() {
-                    self.backend.clear_backup()?;
-                } else {
-                    self.backend.save_backup(&P::encode(&kept))?;
-                }
+                self.backend.clear_backup()?;
                 self.backend.log(LogKind::Info, format!("Done: {restored} restored"));
                 Ok(())
             }

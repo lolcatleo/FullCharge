@@ -39,10 +39,14 @@ it to the app menu. It needs polkit (`pkexec`) to ask for the admin password.
 They are kept in `HKLM\SOFTWARE\lolcat\Fullcharge` on Windows and in
 `~/.config/fullcharge/settings` on Linux.
 
+The Settings tab also has a **speed check**. Run it on the charger and on battery. If
+battery is much slower even with full performance on, the laptop limits itself.
+
 ## What it changes on Windows
 
-- Copies the plugged-in values of the active power plan to its on-battery values:
-  processor, PCI Express, graphics, Wi-Fi, and Intel/AMD groups if present.
+- Searches the PC for every power setting it has, the laptop maker's own included, and
+  gives battery the plugged-in values. It leaves sleep, lid, display and low battery
+  settings alone. That list is `LEFT_ALONE` in `src/windows_plan.rs`.
 - Sets about 30 power values that cause stutter to their fastest setting, many of them
   hidden: no parked CPU cores, no slow start, USB, Wi-Fi and disks stay awake. The list
   is `TARGETS` in `src/windows_plan.rs`.
@@ -70,20 +74,6 @@ They are kept in `HKLM\SOFTWARE\lolcat\Fullcharge` on Windows and in
 | `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\CoalescingTimerInterval` | deleted if present |
 
 Some of these only affect programs started afterwards.
-
-The next ones are only added where they are missing. If the value exists already,
-Fullcharge leaves it alone and says so in the log. They work after a restart, so they
-stay through one, until you turn full performance off, restore, or close the app.
-
-| Value | Created as |
-| --- | --- |
-| `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\GlobalTimerResolutionRequests` | 1 |
-| `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` | 5 |
-| `HKLM\SYSTEM\CurrentControlSet\Services\USB\DisableSelectiveSuspend` | 1 |
-| `HKLM\SYSTEM\CurrentControlSet\Control\Power\EnergyEstimationEnabled` | 0 |
-| `...\Control\Power\EnergyEstimation\TaggedEnergy\DisableTaggedEnergyLogging` | 1 |
-| NVIDIA driver key: `PerfLevelSrc`, `PowerMizerEnable`, `PowerMizerLevel`, `PowerMizerLevelAC` | 0x2222, 1, 1, 1 |
-| Built-in network adapters: `PnPCapabilities` | 24 |
 
 It never touches the Intel thermal service (`esifsvc`) or the processor drivers
 (`intelppm`, `Processor`). They keep the laptop from overheating.
@@ -131,7 +121,7 @@ On Linux:
 
 - You press Turn off, press Restore original settings, or close the window (minimizing keeps it on).
 - The battery drops to the level you chose while unplugged. It starts out at 10%.
-- You shut down, restart or sign out. Values that need a restart stay, see above.
+- You shut down, restart or sign out.
 - After a crash or power cut: on Windows, the next time you open the app. On Linux, a
   restart resets most of it, and Restore brings back the rest.
 

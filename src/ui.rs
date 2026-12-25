@@ -16,6 +16,7 @@ use std::time::Duration;
 use fullcharge::core::{blocked, LogKind, Settings, MIN_STOP};
 use fullcharge::engine::{Engine, LogLine, Snapshot};
 use fullcharge::platform;
+use fullcharge::speed::Check;
 
 /// One page, title bar included. The expanded window is two pages wide.
 const PAGE: egui::Vec2 = vec2(400.0, 640.0);
@@ -131,6 +132,9 @@ struct App {
     dragged: Option<u8>,
     /// Why the last change to the settings was not saved.
     unsaved: Option<String>,
+    speed: Check,
+    /// Who made the laptop, for the advice after a speed check.
+    maker: String,
     glass: Glass,
     window: isize,
     /// Windows 11 rounds the window. Elsewhere it needs a line around it.
@@ -241,6 +245,8 @@ impl App {
             settings,
             dragged: None,
             unsaved: None,
+            speed: Check::default(),
+            maker: platform::maker(),
             glass,
             window,
             rounded,
@@ -805,8 +811,46 @@ impl App {
         if let Some(e) = &self.unsaved {
             let text = format!("This works for now but could not be saved: {e}");
             let galley = limited(&painter, &text, 13.0, theme::DANGER, INNER - 32.0, 3);
-            painter.galley(pos2(left, 358.0), galley, theme::DANGER);
+            painter.galley(pos2(left, 526.0), galley, theme::DANGER);
         }
+        self.speed_check(ui, snap, MARGIN + place.x(1.3));
+    }
+
+    /// Compares the CPU on the charger and on battery.
+    fn speed_check(&mut self, ui: &mut Ui, snap: &Snapshot, x: f32) {
+        let painter = ui.painter().clone();
+        if let Some(line) = self.speed.poll(snap.status.plugged_in) {
+            self.engine.note(line);
+        }
+        let group = Rect::from_min_size(pos2(x, 358.0), vec2(INNER, 156.0));
+        self.group(&painter, group);
+        let left = group.left() + 16.0;
+        painter.text(pos2(left, 388.0), Align2::LEFT_CENTER, "Speed check", strong(16.0), theme::TEXT);
+        let progress = self.speed.progress();
+        let rect = Rect::from_min_size(pos2(group.right() - 16.0 - 96.0, 372.0), vec2(96.0, 32.0));
+        let label = if progress.is_some() { "Testing…" } else { "Start" };
+        if self.button(ui, "speed", rect, label, QUIET, progress.is_none()).clicked() {
+            let ctx = ui.ctx().clone();
+            self.speed.start(snap.status.plugged_in, move || ctx.request_repaint());
+        }
+        let number = |v: Option<f64>| v.map_or("not tested".into(), |v| format!("{v:.0}"));
+        for (i, (name, value)) in
+            [("Charger", number(self.speed.charger)), ("Battery", number(self.speed.battery))].into_iter().enumerate()
+        {
+            let at = pos2(left + i as f32 * (INNER - 32.0) / 2.0, 424.0);
+            let name = painter.text(at, Align2::LEFT_CENTER, name, body(13.0), theme::TEXT_MUTED);
+            painter.text(pos2(name.right() + 8.0, at.y), Align2::LEFT_CENTER, value, strong(13.0), theme::TEXT);
+        }
+        let line = Rect::from_min_size(pos2(left, 441.0), vec2(INNER - 32.0, 4.0));
+        painter.rect_filled(line, 2.0, theme::FILL_STRONG);
+        if let Some(t) = progress {
+            painter.rect_filled(Rect::from_min_size(line.min, vec2(line.width() * t, 4.0)), 2.0, theme::ACCENT);
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        let verdict = self.speed.verdict(&self.maker);
+        let galley = limited(&painter, &verdict, 13.0, theme::TEXT_MUTED, INNER - 32.0, 3);
+        painter.galley(pos2(left, 456.0), galley, theme::TEXT_MUTED);
+        describe(ui, "speed-verdict", Rect::from_min_max(pos2(left, 412.0), group.max), verdict);
     }
 
     fn save_settings(&mut self) {

@@ -155,20 +155,6 @@ fn subkeys(root: Root, key: &str) -> Vec<String> {
     names
 }
 
-/// Driver keys of one kind of device where a value starts with `start`.
-fn device_keys(class: &str, value: &str, start: &str) -> Vec<String> {
-    let class = format!(r"SYSTEM\CurrentControlSet\Control\Class\{class}");
-    subkeys(Root::LocalMachine, &class)
-        .into_iter()
-        .filter(|k| k.len() == 4 && k.bytes().all(|b| b.is_ascii_digit()))
-        .map(|k| format!(r"{class}\{k}"))
-        .filter(|key| match reg_read(Root::LocalMachine, key, value) {
-            Ok(Some(RegValue::Text(t))) => t.to_lowercase().starts_with(start),
-            _ => false,
-        })
-        .collect()
-}
-
 fn text(units: &[u16]) -> String {
     let end = units.iter().position(|c| *c == 0).unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
@@ -222,12 +208,19 @@ pub fn cpu_limit() -> Option<(u32, u32)> {
     used.max_by_key(|c| c.MaxMhz).map(|c| (c.MhzLimit, c.MaxMhz))
 }
 
-/// Facts for the log that help to find out why a laptop is slow.
-pub fn describe_pc() -> Vec<String> {
-    let bios = |name| match reg_read(Root::LocalMachine, r"HARDWARE\DESCRIPTION\System\BIOS", name) {
+fn bios(name: &str) -> String {
+    match reg_read(Root::LocalMachine, r"HARDWARE\DESCRIPTION\System\BIOS", name) {
         Ok(Some(RegValue::Text(t))) => t,
         _ => "unknown".into(),
-    };
+    }
+}
+
+pub fn maker() -> String {
+    bios("SystemManufacturer")
+}
+
+/// Facts for the log that help to find out why a laptop is slow.
+pub fn describe_pc() -> Vec<String> {
     let mut lines = vec![format!("Laptop: {} {}", bios("SystemManufacturer"), bios("SystemProductName"))];
     let mut graphics: Vec<String> = display_devices().iter().map(|d| text(&d.DeviceString)).collect();
     graphics.sort();
@@ -302,6 +295,24 @@ pub fn open_folder() {
     let _ = std::fs::create_dir_all(folder());
     let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let _ = std::process::Command::new(format!(r"{windows}\explorer.exe")).arg(folder()).spawn();
+}
+
+/// The groups in a plan, or the settings in a group.
+fn enumerate(scheme: *const GUID, group: *const GUID, what: POWER_DATA_ACCESSOR) -> Vec<Guid> {
+    let mut found = Vec::new();
+    for index in 0..2000 {
+        let mut id = to_win(Guid(0));
+        let mut size = std::mem::size_of::<GUID>() as u32;
+        // SAFETY: `size` is the size of `id`, and the callers' GUIDs outlive this.
+        let code = unsafe {
+            PowerEnumerate(null_mut(), scheme, group, what, index, (&raw mut id).cast(), &mut size)
+        };
+        if code != ERROR_SUCCESS {
+            break;
+        }
+        found.push(from_win(&id));
+    }
+    found
 }
 
 type GetMode = unsafe extern "system" fn(*mut GUID) -> u32;
@@ -382,24 +393,12 @@ impl Backend for Windows {
         }
     }
 
+    fn groups(&self, scheme: Guid) -> Vec<Guid> {
+        enumerate(&to_win(scheme), null(), ACCESS_SUBGROUP)
+    }
+
     fn settings(&self, scheme: Guid, group: Guid) -> Vec<Guid> {
-        let (s, g) = (to_win(scheme), to_win(group));
-        let mut found = Vec::new();
-        for index in 0..2000 {
-            let mut id = to_win(Guid(0));
-            let mut size = std::mem::size_of::<GUID>() as u32;
-            // SAFETY: `size` is the size of `id`.
-            let code = unsafe {
-                PowerEnumerate(
-                    null_mut(), &s, &g, ACCESS_INDIVIDUAL_SETTING, index, (&raw mut id).cast(), &mut size,
-                )
-            };
-            if code != ERROR_SUCCESS {
-                break;
-            }
-            found.push(from_win(&id));
-        }
-        found
+        enumerate(&to_win(scheme), &to_win(group), ACCESS_INDIVIDUAL_SETTING)
     }
 
     fn read_ac(&self, scheme: Guid, group: Guid, setting: Guid) -> Result<u32, String> {
@@ -466,15 +465,6 @@ impl Backend for Windows {
         games.sort();
         games.dedup();
         games
-    }
-
-    fn nvidia_keys(&self) -> Vec<String> {
-        device_keys("{4d36e968-e325-11ce-bfc1-08002be10318}", "ProviderName", "nvidia")
-    }
-
-    fn network_keys(&self) -> Vec<String> {
-        // Built-in adapters only: virtual ones have nothing to switch off.
-        device_keys("{4d36e972-e325-11ce-bfc1-08002be10318}", "MatchingDeviceId", r"pci\")
     }
 
     fn describe_pc(&self) -> Vec<String> {

@@ -28,6 +28,8 @@ pub struct Snapshot {
     /// Original values that can be put back.
     pub saved: usize,
     pub log: Arc<Vec<LogLine>>,
+    /// Lines from the window that still have to go into the log.
+    notes: Vec<String>,
 }
 
 #[derive(Clone, PartialEq)]

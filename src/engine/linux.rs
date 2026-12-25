@@ -63,7 +63,11 @@ impl Worker {
         self.update(|s| s.notice = Some(notice));
     }
 
-    fn refresh(&self) {
+    fn refresh(&mut self) {
+        let notes = std::mem::take(&mut lock(&self.shared).notes);
+        for note in notes {
+            self.log(LogKind::Info, note);
+        }
         let (status, plan) = (linux::status(), linux::plan_name());
         self.update(|s| {
             s.status = status;
@@ -273,6 +277,11 @@ impl Engine {
 }
 
 impl Engine {
+    /// Adds a line to the log.
+    pub fn note(&self, text: String) {
+        lock(&self.shared).notes.push(text);
+    }
+
     pub fn set_stop_at(&self, percent: u8) {
         let _ = self.events.send(Event::StopAt(percent));
     }

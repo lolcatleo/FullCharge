@@ -1,6 +1,7 @@
 //! Fullcharge, created by lolcat.
 pub mod core;
 pub mod engine;
+pub mod speed;
 
 #[cfg(target_os = "linux")]
 pub mod helper;

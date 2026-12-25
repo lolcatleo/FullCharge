@@ -461,6 +461,10 @@ pub fn plan_name() -> Option<String> {
     Some(first.chain(name.chars().skip(1)).collect())
 }
 
+pub fn maker() -> String {
+    fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default().trim().to_string()
+}
+
 pub fn user_id() -> u32 {
     // SAFETY: this call can't fail.
     unsafe { libc::geteuid() }
