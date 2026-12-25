@@ -1,6 +1,8 @@
 //! The real Windows power settings and registry.
 
-use crate::core::{Backend, Guid, LogKind, RegPath, RegValue, Root, Status};
+use crate::core::{LogKind, Status, Store};
+use crate::engine::{add_line, LogLine};
+use crate::windows_plan::{Backend, Guid, RegPath, RegValue, Root};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -23,12 +25,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const MODES_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
 const AC_MODE_VALUE: &str = "ActiveOverlayAcPowerScheme";
 const DC_MODE_VALUE: &str = "ActiveOverlayDcPowerScheme";
+/// Texts that differ between systems.
+pub const NAME: &str = "Windows";
+pub const PLAN_LABEL: &str = "Windows plan";
+pub const SETTINGS_RISK: &str = "Registry and power settings change";
+
 const APP_KEY: &str = r"SOFTWARE\lolcat\Fullcharge";
 /// Where the app kept its backup while it was called Unplugged.
 const OLD_APP_KEY: &str = r"SOFTWARE\lolcat\Unplugged";
 const BACKUP_VALUE: &str = "Backup";
-/// Lines kept for the window. The file has all of them.
-const LOG_LINES: usize = 500;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -167,13 +172,6 @@ pub fn open_folder() {
     let _ = std::fs::create_dir_all(folder());
     let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let _ = std::process::Command::new(format!(r"{windows}\explorer.exe")).arg(folder()).spawn();
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct LogLine {
-    pub time: String,
-    pub kind: LogKind,
-    pub text: String,
 }
 
 type GetMode = unsafe extern "system" fn(*mut GUID) -> u32;
@@ -353,7 +351,9 @@ impl Backend for Windows {
             None => reg_delete(path.root, &path.key, &path.name),
         }
     }
+}
 
+impl Store for Windows {
     fn export(&mut self, reg_file: &str) -> Result<String, String> {
         let (path, mut file) = new_file("original-registry", "reg")?;
         // Registry Editor expects UTF-16 with a byte order mark.
@@ -371,11 +371,7 @@ impl Backend for Windows {
         if let Some(file) = &mut self.log_file {
             let _ = write!(file, "{time}  {text}\r\n");
         }
-        let lines = Arc::make_mut(&mut self.lines);
-        if lines.len() >= LOG_LINES {
-            lines.drain(..LOG_LINES / 5);
-        }
-        lines.push(LogLine { time, kind, text });
+        add_line(&mut self.lines, LogLine { time, kind, text });
     }
 
     fn load_backup(&self) -> Result<Option<String>, String> {

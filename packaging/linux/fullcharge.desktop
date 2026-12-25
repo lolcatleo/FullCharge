@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fullcharge
+Comment=Plugged-in performance on battery
+Exec=fullcharge
+Icon=fullcharge
+Terminal=false
+Categories=Utility;System;
+Keywords=battery;power;performance;laptop;
+StartupWMClass=fullcharge

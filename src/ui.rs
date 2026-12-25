@@ -9,12 +9,11 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, ViewportCommand,
     WidgetInfo, WidgetType,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 use fullcharge::core::{blocked, LogKind, CUTOFF_PERCENT};
-use fullcharge::engine::{Engine, Snapshot};
-use fullcharge::win;
+use fullcharge::engine::{Engine, LogLine, Snapshot};
+use fullcharge::platform;
 
 /// One page, title bar included. The expanded window is two pages wide.
 const PAGE: egui::Vec2 = vec2(400.0, 640.0);
@@ -28,7 +27,7 @@ const RISKS: [(Icon, &str, &str); 5] = [
     (Icon::Flame, "More heat and fan noise", "Keep the vents clear. Don't run it in a bag."),
     (Icon::Battery, "Battery wear", "Heat and heavy drain age a battery sooner."),
     (Icon::Power, "Sudden shutdown", "A weak battery can cut out. Save your work."),
-    (Icon::Sliders, "Registry and power settings change", "Turning it off puts them back."),
+    (Icon::Sliders, platform::SETTINGS_RISK, "Turning it off puts them back."),
 ];
 
 pub fn run() -> Result<(), String> {
@@ -37,7 +36,8 @@ pub fn run() -> Result<(), String> {
         .with_resizable(false)
         .with_maximize_button(false)
         // The app draws its own title bar.
-        .with_decorations(false);
+        .with_decorations(false)
+        .with_app_id("fullcharge");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(icon);
     }
@@ -50,23 +50,74 @@ pub fn run() -> Result<(), String> {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             // The layout has fixed sizes, so it can't follow a zoom.
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-            let window = match cc.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-                _ => 0,
-            };
+            let window = frame::handle(cc);
             let ctx = cc.egui_ctx.clone();
             let engine = Engine::start(move || ctx.request_repaint())?;
-            let rounded = win::round_corners(window);
-            Ok(Box::new(App::new(engine, window, rounded, win::animations_enabled())))
+            let rounded = frame::round_corners(window);
+            Ok(Box::new(App::new(engine, window, rounded, platform::animations_enabled())))
         }),
     )
     .map_err(|e| e.to_string())
 }
 
+/// The window itself, in pixels.
+#[cfg(windows)]
+mod frame {
+    use fullcharge::win;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    pub use win::round_corners;
+
+    pub fn handle(cc: &eframe::CreationContext<'_>) -> isize {
+        match cc.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => 0,
+        }
+    }
+
+    pub fn screen_size(_: &eframe::egui::Context, window: isize) -> Option<(f32, f32)> {
+        win::screen_size(window)
+    }
+
+    pub fn resize(_: &eframe::egui::Context, window: isize, width: f32, height: f32) -> bool {
+        win::resize(window, width, height)
+    }
+}
+
+/// The window itself, in pixels. On Linux the desktop decides where it goes.
+#[cfg(not(windows))]
+mod frame {
+    use eframe::egui::{vec2, Context, ViewportCommand};
+
+    pub fn handle(_: &eframe::CreationContext<'_>) -> isize {
+        0
+    }
+
+    pub fn round_corners(_: isize) -> bool {
+        false
+    }
+
+    pub fn screen_size(ctx: &Context, _: isize) -> Option<(f32, f32)> {
+        let size = ctx.input(|i| i.viewport().monitor_size)? * ctx.pixels_per_point();
+        // Leave room for a panel. Some desktops don't say how big theirs is.
+        (size.y > 0.0).then_some((size.x, size.y - 48.0 * ctx.native_pixels_per_point().unwrap_or(1.0)))
+    }
+
+    /// False, without any change, when the screen is not wide enough.
+    pub fn resize(ctx: &Context, window: isize, width: f32, height: f32) -> bool {
+        if screen_size(ctx, window).is_some_and(|(w, _)| w < width) {
+            return false;
+        }
+        let size = vec2(width, height) / ctx.pixels_per_point();
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        true
+    }
+}
+
 struct App {
     engine: Engine,
     window: isize,
-    /// Windows 11 rounds the window. Windows 10 needs a line around it.
+    /// Windows 11 rounds the window. Elsewhere it needs a line around it.
     rounded: bool,
     /// The window was made to fit a small screen, if it had to be.
     fitted: bool,
@@ -75,7 +126,7 @@ struct App {
     understood: bool,
     /// A control that takes the keyboard focus as soon as it can.
     focus: Option<&'static str>,
-    /// False when animations are off in Windows.
+    /// False when animations are off in the system settings.
     motion: bool,
     tab: usize,
     expanded: bool,
@@ -185,11 +236,11 @@ impl App {
         }
         self.fitted = true;
         let scale = ctx.pixels_per_point();
-        if let Some((_, height)) = win::screen_size(self.window) {
+        if let Some((_, height)) = frame::screen_size(ctx, self.window) {
             let zoom = height / (PAGE.y * scale);
             if zoom < 1.0 {
                 ctx.set_zoom_factor(zoom * ctx.zoom_factor());
-                win::resize(self.window, PAGE.x * scale * zoom, height);
+                frame::resize(ctx, self.window, PAGE.x * scale * zoom, height);
             }
         }
     }
@@ -199,7 +250,7 @@ impl App {
         let scale = ctx.pixels_per_point();
         // Rounding may not make the window a pixel higher than the screen.
         let height = (PAGE.y * scale).floor();
-        if win::resize(self.window, PAGE.x * pages * scale, height) {
+        if frame::resize(ctx, self.window, PAGE.x * pages * scale, height) {
             self.expanded = !self.expanded;
             ctx.request_repaint();
         }
@@ -344,7 +395,7 @@ impl App {
         } else if is_low(snap) {
             ("Battery is low", String::new())
         } else {
-            ("Saving battery", "Windows may slow this laptop down.".to_string())
+            ("Saving battery", format!("{} may slow this laptop down.", platform::NAME))
         };
         let x = place.x(1.1);
         let center = PAGE.x / 2.0 + x;
@@ -410,7 +461,7 @@ impl App {
         };
         let group = Rect::from_min_size(pos2(MARGIN + x, 458.0), vec2(INNER, 3.0 * ROW));
         painter.rect_filled(group, 18.0, theme::GROUP);
-        let rows = [("Power", power), ("Windows plan", plan), ("Settings", settings)];
+        let rows = [("Power", power), (platform::PLAN_LABEL, plan), ("Settings", settings)];
         for (i, (name, value)) in rows.into_iter().enumerate() {
             let row = Rect::from_min_size(group.min + vec2(0.0, i as f32 * ROW), vec2(INNER, ROW));
             let y = row.center().y;
@@ -495,7 +546,7 @@ impl App {
         let look = Look { icon: Some(Icon::Folder), ..QUIET };
         let rect = Rect::from_min_size(pos2(PAGE.x - MARGIN - 148.0 + x, 216.0), vec2(148.0, 32.0));
         if self.button(ui, "folder", rect, "Backup folder", look, true).clicked() {
-            win::open_folder();
+            platform::open_folder();
         }
         self.log(ui, snap, place.x(1.3));
     }
@@ -774,7 +825,7 @@ fn is_low(snap: &Snapshot) -> bool {
 }
 
 /// One log entry. `t` is how far it has faded and slid in.
-fn log_line(ui: &mut Ui, line: &win::LogLine, t: f32) {
+fn log_line(ui: &mut Ui, line: &LogLine, t: f32) {
     let (kind, color) = match line.kind {
         LogKind::Info => (Icon::Info, theme::TEXT_MUTED),
         LogKind::Created => (Icon::Plus, theme::ACCENT),
@@ -785,7 +836,7 @@ fn log_line(ui: &mut Ui, line: &win::LogLine, t: f32) {
     };
     // Registry paths have no spaces, so let them break anywhere.
     let mut job = egui::text::LayoutJob::simple(line.text.clone(), body(12.5), theme::TEXT, INNER - 124.0);
-    job.wrap.break_anywhere = line.text.contains('\\');
+    job.wrap.break_anywhere = line.text.contains(['\\', '/']);
     let galley = ui.painter().layout_job(job);
     let height = galley.size().y + 12.0;
     let (rect, response) = ui.allocate_exact_size(vec2(INNER, height), Sense::hover());

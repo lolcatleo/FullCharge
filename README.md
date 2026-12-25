@@ -1,9 +1,7 @@
 # Fullcharge
 
-Keep your Windows laptop running at plugged-in performance on battery.
-
-Windows slows many laptops down when you unplug them. Fullcharge applies your
-plugged-in performance settings to battery power. Created by lolcat.
+Keep your Windows or Linux laptop running at plugged-in performance on battery.
+Created by lolcat.
 
 ![Performance and Restore side by side](docs/expanded.png)
 
@@ -11,18 +9,26 @@ plugged-in performance settings to battery power. Created by lolcat.
 
 ## Download
 
-Get `Fullcharge.exe` from [Releases](https://github.com/lolcatleo/FullCharge/releases).
-It needs 64-bit Windows 10 or 11 and administrator rights. The app is not signed,
-so Windows may warn about an unknown publisher.
+Get it from [Releases](https://github.com/lolcatleo/FullCharge/releases).
+
+| System | File |
+| --- | --- |
+| Windows 10 or 11, 64-bit | `Fullcharge.exe` |
+| Ubuntu 22.04, Debian 12, Mint 21 or newer | `fullcharge_*_amd64.deb` |
+| Other 64-bit Linux with glibc 2.35 or newer and systemd | `fullcharge-*-linux-x86_64.tar.gz` |
+
+On Windows the app is not signed, so Windows may warn about an unknown publisher.
+On Linux, unpack the `.tar.gz` and run `./fullcharge`, or `sudo ./install.sh` to add
+it to the app menu. It needs polkit (`pkexec`) to ask for the admin password.
 
 ## Before you use it
 
 - The battery drains faster, the laptop runs hotter, and heavy use wears the
   battery out sooner. A weak battery can cut out, so save your work.
-- It changes power settings and the registry. It backs up your settings first.
+- It changes power settings, and the registry on Windows. It backs up your settings first.
 - Keep the app open while you use it. Closing it restores your settings.
 
-## What it changes while it is on
+## What it changes on Windows
 
 - Copies the plugged-in values of the active power plan to its on-battery values:
   processor, PCI Express, graphics, Wi-Fi, and Intel/AMD groups if present.
@@ -43,19 +49,52 @@ so Windows may warn about an unknown publisher.
 
 Some of these only affect programs started afterwards, or need a restart.
 
+## What it changes on Linux
+
+Linux has one set of power values instead of one per power source, so Fullcharge
+sets the fast ones and keeps yours for later. It skips whatever your laptop lacks.
+
+| Setting | Set to |
+| --- | --- |
+| Power profile (power-profiles-daemon or TuneD) | performance |
+| Firmware profile, `/sys/firmware/acpi/platform_profile` | the fastest on offer |
+| Intel `no_turbo` and `max_perf_pct`, CPU `boost` | 0, 100 and 1 |
+| CPU top speed, `scaling_max_freq` | the CPU's own maximum |
+| CPU energy preference and governor | performance |
+| PCI Express power saving (ASPM) | performance |
+| `vm.laptop_mode` | 0 |
+| AMD graphics speed, if forced to low | auto |
+
+If TLP or a similar tool changes these when you plug in or unplug, Fullcharge sets
+them again. It treats the tool's values as the originals to go back to.
+
+The window runs as your normal user. A small helper runs as root, accepts only "turn
+on" and "turn off", and restores your settings when the window goes away.
+
 ## Backups and log
+
+On Windows:
+
 
 - The old values are saved first, in `HKLM\SOFTWARE\lolcat\Fullcharge`. The Restore
   tab uses this copy because only administrators can change it.
 - `%TEMP%\Fullcharge` gets a readable `original-registry-*.reg` and a `log-*.txt`.
   Windows may clean this folder up, so copy files you want to keep.
 
+On Linux:
+
+- The old values are saved first, in `/var/lib/fullcharge/backup`, which only root can
+  change.
+- `/tmp/fullcharge-<user id>` gets a readable `original-settings-*.sh` and a
+  `log-*.txt`. Most systems empty this folder on a restart.
+
 ## When it puts everything back
 
 - You press Turn off, press Restore original settings, or close the window (minimizing keeps it on).
 - The battery reaches 10% while unplugged.
 - You shut down, restart or sign out.
-- After a crash or power cut: the next time you open the app.
+- After a crash or power cut: on Windows, the next time you open the app. On Linux, a
+  restart resets most of it, and Restore brings back the rest.
 
 ## Limits
 
@@ -64,9 +103,11 @@ Some laptops lower CPU or GPU power in firmware when unplugged. No app can lift 
 ## Build
 
     cargo test --lib   # safety logic
-    cargo build --release --target x86_64-pc-windows-gnu
+    cargo build --release                                  # Linux
+    cargo build --release --target x86_64-pc-windows-gnu   # Windows
 
-On Linux this needs the `gcc-mingw-w64-x86-64` package.
+Building for Windows on Linux needs the `gcc-mingw-w64-x86-64` package.
+`packaging/linux/package.sh target/release/Fullcharge out` makes the Linux packages.
 
 ## Design
 

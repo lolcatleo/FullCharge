@@ -1,23 +1,21 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! Fullcharge, created by lolcat.
 
-#[cfg(windows)]
 mod theme;
-#[cfg(windows)]
 mod ui;
 
-#[cfg(windows)]
+use fullcharge::platform;
+
 fn main() {
-    if !fullcharge::win::claim_single_instance() {
-        fullcharge::win::message("Fullcharge is already running.");
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(fullcharge::helper::FLAG) {
+        std::process::exit(fullcharge::helper::run());
+    }
+    if !platform::claim_single_instance() {
+        platform::message("Fullcharge is already running.");
         return;
     }
     if let Err(e) = ui::run() {
-        fullcharge::win::message(&format!("Fullcharge could not open its window.\n\n{e}"));
+        platform::message(&format!("Fullcharge could not open its window.\n\n{e}"));
     }
-}
-
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("Fullcharge only runs on Windows.");
 }
