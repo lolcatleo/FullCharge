@@ -2,7 +2,7 @@
 //! hears about power changes and about shutdown, even while the UI is minimized.
 
 use super::{describe, lock, Notice, Snapshot};
-use crate::core::{Controller, Status};
+use crate::core::{Controller, LogKind, Status, Store};
 use crate::win::{self, wide, Windows};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -29,6 +29,10 @@ struct State {
     controller: Controller<Windows>,
     shared: Arc<Mutex<Snapshot>>,
     repaint: Box<dyn Fn()>,
+    /// Ticks since the boost started.
+    ticks: u32,
+    /// Already told that the laptop holds its CPU back.
+    told: bool,
 }
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
@@ -66,7 +70,29 @@ impl State {
             // On its own thread, so the box never holds up the engine.
             std::thread::spawn(move || win::message(&text));
         }
+        self.watch(&status);
         self.publish(status, false);
+    }
+
+    /// Says so when the laptop's own limits are what makes it slow.
+    fn watch(&mut self, status: &Status) {
+        if !self.controller.is_on() {
+            (self.ticks, self.told) = (0, false);
+            return;
+        }
+        self.ticks += 1;
+        if self.told || status.plugged_in || self.ticks % 5 != 0 {
+            return;
+        }
+        if let Some((limit, max)) = win::cpu_limit().filter(|(limit, max)| limit * 10 < max * 9) {
+            self.told = true;
+            let percent = limit * 100 / max;
+            let text = format!(
+                "Your laptop itself is holding the CPU at {percent}% of its rated speed. Apps can't lift that."
+            );
+            self.controller.backend.log(LogKind::Info, format!("{text} ({limit} of {max} MHz)"));
+            self.notify(text, false);
+        }
     }
 
     fn enable(&mut self) {
@@ -174,6 +200,8 @@ impl Engine {
                     controller: Controller::new(Windows::new()),
                     shared: for_thread,
                     repaint: Box::new(repaint),
+                    ticks: 0,
+                    told: false,
                 };
                 state.controller.set_stop_at(stop_at);
                 match state.controller.recover() {

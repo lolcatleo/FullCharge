@@ -23,6 +23,26 @@ pub struct Look {
 
 /// For tabs and buttons. Dark and soft enough to read white text on.
 pub const REGULAR: Look = Look { tint: [0.17, 0.18, 0.19, 0.50], bend: 20.0, blur: 7.0 };
+/// For boards with rows. They sit on soft colors, so they skip the blur, which
+/// is the expensive part.
+pub const BOARD: Look = Look { tint: [0.13, 0.13, 0.15, 0.52], bend: 16.0, blur: 0.0 };
+/// For the warning, which covers text.
+pub const SHEET: Look = Look { tint: [0.15, 0.15, 0.17, 0.74], bend: 26.0, blur: 11.0 };
+
+impl Look {
+    /// The same glass in another color. `amount` is how much of it shows.
+    pub fn colored(self, color: egui::Color32, amount: f32) -> Self {
+        let [r, g, b, _] = color.to_array().map(|c| f32::from(c) / 255.0);
+        Self { tint: [r, g, b, amount.clamp(0.0, 1.0)], ..self }
+    }
+
+    /// Between this look and another one.
+    pub fn toward(self, other: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t.clamp(0.0, 1.0);
+        let tint = std::array::from_fn(|i| mix(self.tint[i], other.tint[i]));
+        Self { tint, bend: mix(self.bend, other.bend), blur: mix(self.blur, other.blur) }
+    }
+}
 
 pub struct Glass {
     /// None when this graphics driver can't do it.
@@ -103,6 +123,9 @@ vec3 look_up(vec2 p) { return TEXTURE(picture, clamp(p, low, high) / size).rgb; 
 
 // Twenty-eight samples on a spiral, for an even blur without a second pass.
 vec3 soft(vec2 p, vec2 shift) {
+    if (blur < 0.01) {
+        return vec3(look_up(p + shift * 0.94).r, look_up(p + shift).g, look_up(p + shift * 1.06).b);
+    }
     vec3 sum = vec3(0.0);
     for (int i = 0; i < 28; i++) {
         float n = float(i);

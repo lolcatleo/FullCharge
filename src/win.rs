@@ -2,6 +2,7 @@
 
 use crate::core::{valid_stop, LogKind, Settings, Status, Store};
 use crate::engine::{add_line, LogLine};
+use crate::nvidia;
 use crate::windows_plan::{Backend, Guid, RegPath, RegValue, Root};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -12,9 +13,7 @@ use std::sync::Arc;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
-use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::Registry::*;
@@ -129,6 +128,101 @@ fn reg_delete(root: Root, key: &str, value: &str) -> Result<(), String> {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
         code => check("Writing the registry", code),
     }
+}
+
+/// Names of the keys below a key of the current user.
+fn subkeys(key: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut handle: HKEY = null_mut();
+    // SAFETY: the handle is only used after it was opened, and closed once.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(key).as_ptr(), 0, KEY_READ, &mut handle) != ERROR_SUCCESS {
+            return names;
+        }
+        for i in 0..500 {
+            let mut name = [0u16; 256];
+            let mut length = name.len() as u32;
+            let code = RegEnumKeyExW(
+                handle, i, name.as_mut_ptr(), &mut length, null_mut(), null_mut(), null_mut(), null_mut(),
+            );
+            if code != ERROR_SUCCESS {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..length as usize]));
+        }
+        RegCloseKey(handle);
+    }
+    names
+}
+
+fn text(units: &[u16]) -> String {
+    let end = units.iter().position(|c| *c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+fn display_devices() -> Vec<DISPLAY_DEVICEW> {
+    (0..64)
+        .map_while(|i| {
+            // SAFETY: the struct is plain data with its size set.
+            unsafe {
+                let mut d: DISPLAY_DEVICEW = std::mem::zeroed();
+                d.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+                (EnumDisplayDevicesW(null(), i, &mut d, 0) != 0).then_some(d)
+            }
+        })
+        .collect()
+}
+
+/// Screens that show the desktop.
+fn screens() -> Vec<String> {
+    let shown = |d: &&DISPLAY_DEVICEW| d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0;
+    display_devices().iter().filter(shown).map(|d| text(&d.DeviceName)).collect()
+}
+
+fn display_mode(screen: &str, which: u32) -> Option<DEVMODEW> {
+    // SAFETY: the struct is plain data with its size set.
+    unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        (EnumDisplaySettingsW(wide(screen).as_ptr(), which, &mut mode) != 0).then_some(mode)
+    }
+}
+
+/// The CPU speed that Windows may use right now, and the CPU's rated speed, in
+/// MHz. A lower first number means the laptop itself is holding it back.
+pub fn cpu_limit() -> Option<(u32, u32)> {
+    let cores = std::thread::available_parallelism().map_or(64, |n| n.get()).max(64);
+    let size = std::mem::size_of::<PROCESSOR_POWER_INFORMATION>();
+    // SAFETY: the buffer is as large as the size passed along.
+    let info = unsafe {
+        let mut info: Vec<PROCESSOR_POWER_INFORMATION> = vec![std::mem::zeroed(); cores];
+        let code = CallNtPowerInformation(
+            ProcessorInformation, null(), 0, info.as_mut_ptr().cast(), (size * cores) as u32,
+        );
+        if code != 0 {
+            return None;
+        }
+        info
+    };
+    let used = info.iter().filter(|c| c.MaxMhz > 0);
+    used.max_by_key(|c| c.MaxMhz).map(|c| (c.MhzLimit, c.MaxMhz))
+}
+
+/// Facts for the log that help to find out why a laptop is slow.
+pub fn describe_pc() -> Vec<String> {
+    let bios = |name| match reg_read(Root::LocalMachine, r"HARDWARE\DESCRIPTION\System\BIOS", name) {
+        Ok(Some(RegValue::Text(t))) => t,
+        _ => "unknown".into(),
+    };
+    let mut lines = vec![format!("Laptop: {} {}", bios("SystemManufacturer"), bios("SystemProductName"))];
+    let mut graphics: Vec<String> = display_devices().iter().map(|d| text(&d.DeviceString)).collect();
+    graphics.sort();
+    graphics.dedup();
+    lines.push(format!("Graphics: {}", graphics.join(", ")));
+    if let Some((limit, max)) = cpu_limit() {
+        lines.push(format!("CPU: allowed {limit} of {max} MHz"));
+    }
+    lines
 }
 
 /// Local date and time, for file names and for the log.
@@ -339,6 +433,87 @@ impl Backend for Windows {
             check("Changing the power mode", unsafe { set(&g) })?;
         }
         reg_write_string(MODES_KEY, DC_MODE_VALUE, &mode.to_string())
+    }
+
+    fn games(&self) -> Vec<String> {
+        const LIST: &str = r"System\GameConfigStore\Children";
+        let mut games: Vec<String> = subkeys(LIST)
+            .into_iter()
+            .filter_map(|k| match reg_read(Root::CurrentUser, &format!(r"{LIST}\{k}"), "MatchedExeFullPath") {
+                Ok(Some(RegValue::Text(path))) => Some(path),
+                _ => None,
+            })
+            .filter(|path| std::path::Path::new(path).is_file())
+            .collect();
+        games.sort();
+        games.dedup();
+        games
+    }
+
+    fn describe_pc(&self) -> Vec<String> {
+        describe_pc()
+    }
+
+    fn has_nvidia(&self) -> bool {
+        nvidia::is_present()
+    }
+
+    fn read_driver(&self, id: u32) -> Result<Option<u32>, String> {
+        nvidia::read(id)
+    }
+
+    fn write_driver(&mut self, id: u32, v: Option<u32>) -> Result<(), String> {
+        nvidia::write(id, v)
+    }
+
+    fn screen(&self) -> Option<(String, u32, u32)> {
+        // With more screens a laptop is mostly at a desk, and an outside
+        // screen may not show every rate it claims to have.
+        let [name] = &screens()[..] else { return None };
+        let now = display_mode(name, ENUM_CURRENT_SETTINGS)?;
+        let best = (0..)
+            .map_while(|i| display_mode(name, i))
+            .filter(|m| {
+                let same_size = (m.dmPelsWidth, m.dmPelsHeight) == (now.dmPelsWidth, now.dmPelsHeight);
+                // SAFETY: display modes use this part of the unions.
+                let progressive = unsafe { m.Anonymous2.dmDisplayFlags } & DM_INTERLACED == 0;
+                same_size && progressive && m.dmBitsPerPel == now.dmBitsPerPel
+            })
+            .map(|m| m.dmDisplayFrequency)
+            .max()?;
+        let current = now.dmDisplayFrequency;
+        // 59 and 60 are the same rate, rounded differently.
+        Some((name.clone(), current, if best > current + 2 { best } else { current }))
+    }
+
+    fn refresh_rate(&self, screen: &str) -> Option<u32> {
+        Some(display_mode(screen, ENUM_CURRENT_SETTINGS)?.dmDisplayFrequency)
+    }
+
+    fn set_refresh_rate(&mut self, screen: &str, hertz: u32) -> Result<(), String> {
+        let name = wide(screen);
+        // Back to what Windows has saved, if that is the wanted rate. It also
+        // brings back a variable rate, which has no number of its own.
+        let saved = display_mode(screen, ENUM_REGISTRY_SETTINGS);
+        if saved.is_some_and(|m| m.dmDisplayFrequency == hertz) {
+            // SAFETY: no mode means the saved one.
+            let code = unsafe { ChangeDisplaySettingsExW(name.as_ptr(), null(), null_mut(), 0, null()) };
+            if code == DISP_CHANGE_SUCCESSFUL && self.refresh_rate(screen) == Some(hertz) {
+                return Ok(());
+            }
+        }
+        let mut mode = display_mode(screen, ENUM_CURRENT_SETTINGS).ok_or("the screen is gone")?;
+        mode.dmDisplayFrequency = hertz;
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        // Test first. Without a flag to save it, a restart also undoes it.
+        for flags in [CDS_TEST, 0] {
+            // SAFETY: the mode came from Windows and has its size set.
+            let code = unsafe { ChangeDisplaySettingsExW(name.as_ptr(), &mode, null_mut(), flags, null()) };
+            if code != DISP_CHANGE_SUCCESSFUL {
+                return Err(format!("the screen refused {hertz} Hz (code {code})"));
+            }
+        }
+        Ok(())
     }
 
     fn setting_name(&self, scheme: Guid, group: Guid, setting: Guid) -> String {

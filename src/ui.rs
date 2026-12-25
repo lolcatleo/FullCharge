@@ -2,7 +2,7 @@
 //! bar. Expanded, it keeps Performance on the left and shows another page next
 //! to it.
 
-use crate::glass::{Glass, REGULAR};
+use crate::glass::{Glass, Look as GlassLook, BOARD, REGULAR, SHEET};
 use crate::theme::{
     self, arc, body, cat_button, display, icon, mix, strong, stroke, Icon, Spring, WindowButton,
 };
@@ -152,6 +152,10 @@ struct App {
     page: Spring,
     /// 0 when compact, 1 when two pages are side by side.
     wide: Spring,
+    /// 0 when only the current tab shows, 1 when all of them do.
+    tabs_shown: Spring,
+    /// When the tabs fold up again, unless something keeps them open.
+    tabs_until: f64,
     /// False while drawing something that can be seen but not used.
     interactive: bool,
     /// Log lines revealed so far. The fraction is the line fading in.
@@ -250,6 +254,8 @@ impl App {
             expanded: false,
             page: Spring { at: 0.0, speed: 0.0 },
             wide: Spring { at: 0.0, speed: 0.0 },
+            tabs_shown: Spring { at: 0.0, speed: 0.0 },
+            tabs_until: 0.0,
             interactive: true,
             log_shown: 0.0,
         }
@@ -302,7 +308,9 @@ impl App {
         }
     }
 
-    /// The bar moves the window. The tabs sit in its middle.
+    /// The bar moves the window. At rest it shows the window buttons and the
+    /// current tab in its middle. Pointing at the tab unfolds all of them and
+    /// moves the buttons aside.
     fn title_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let bar = Rect::from_min_size(Pos2::ZERO, vec2(ui.max_rect().width(), BAR));
@@ -312,39 +320,70 @@ impl App {
         } else if response.drag_started_by(PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        let wide = self.wide.at.clamp(0.0, 1.0);
         let mut painter = ui.painter().clone();
-        painter.multiply_opacity(wide);
+        painter.multiply_opacity(self.wide.at.clamp(0.0, 1.0));
         let title = pos2(PAGE.x / 2.0, bar.center().y);
         painter.text(title, Align2::CENTER_CENTER, "Fullcharge", strong(14.0), theme::TEXT);
+        self.unfold_tabs(&ctx, bar);
         self.tabs(ui);
+    }
+
+    /// Where the tabs are right now.
+    fn tabs_place(&self) -> Rect {
+        let y = BAR / 2.0;
+        if self.expanded {
+            return Rect::from_center_size(pos2(PAGE.x * 1.5, y), vec2(204.0, 34.0));
+        }
+        let t = self.tabs_shown.at;
+        Rect::from_x_y_ranges(egui::lerp(183.0..=106.0, t)..=egui::lerp(315.0..=390.0, t), y - 17.0..=y + 17.0)
+    }
+
+    fn unfold_tabs(&mut self, ctx: &egui::Context, bar: Rect) {
+        const LINGER: f64 = 0.35;
+        let now = ctx.input(|i| i.time);
+        let pointer = ctx.pointer_hover_pos().filter(|_| self.interactive);
+        let open = now < self.tabs_until;
+        // Pointing at the tab opens them. Then the whole bar keeps them open,
+        // so the way to the window buttons does not close them.
+        let area = if open { bar } else { self.tabs_place().expand(3.0) };
+        let focused = ctx.memory(|m| m.focused()).is_some_and(|f| TABS.iter().any(|t| f == Id::new(t.0)));
+        if pointer.is_some_and(|p| area.contains(p)) || focused {
+            self.tabs_until = self.tabs_until.max(now + LINGER);
+        }
+        let open = now < self.tabs_until || self.expanded;
+        if open && !self.expanded {
+            ctx.request_repaint_after(Duration::from_secs_f64(self.tabs_until - now + 0.01));
+        }
+        let target = if open { 1.0 } else { 0.0 };
+        if !self.motion {
+            self.tabs_shown = Spring { at: target, speed: 0.0 };
+        } else if self.tabs_shown.step(target, ctx.input(|i| i.stable_dt)) {
+            ctx.request_repaint();
+        }
     }
 
     fn tabs(&mut self, ui: &mut Ui) {
         // Expanded, the left half always shows the first page.
         let first = usize::from(self.expanded);
         let shown = &TABS[first..];
-        let track = if self.expanded {
-            Rect::from_center_size(pos2(PAGE.x * 1.5, BAR / 2.0), vec2(200.0, 32.0))
-        } else {
-            Rect::from_min_size(pos2(96.0, BAR / 2.0 - 16.0), vec2(288.0, 32.0))
-        };
+        let track = self.tabs_place();
+        let unfolded = self.tabs_shown.at.clamp(0.0, 1.0);
         let painter = ui.painter().clone();
-        let pointer = ui.ctx().pointer_hover_pos().unwrap_or(track.center());
-        if self.settings.glass {
-            let light = if self.interactive && track.contains(pointer) { 0.6 } else { 0.0 };
-            self.glass.paint(&painter, track, 16.0, REGULAR, (pointer, light));
-        } else {
-            painter.rect_filled(track, 16.0, theme::FILL);
-        }
-        let width = (track.width() - 4.0) / shown.len() as f32;
+        let radius = track.height() / 2.0;
+        self.surface(&painter, track, radius, REGULAR, theme::FILL);
+
+        let inner = track.shrink(3.0);
+        let width = inner.width() / shown.len() as f32;
         // The thumb follows the pages and stretches with their speed.
         let stretch = (self.page.speed.abs() * 3.0).min(18.0);
         let at = self.page.at.max(first as f32) - first as f32;
-        let left = track.left() + 2.0 + at * width - stretch / 2.0;
-        let thumb = Rect::from_min_size(pos2(left, track.top() + 2.0), vec2(width + stretch, 28.0));
-        let color = if self.settings.glass { Color32::from_white_alpha(34) } else { theme::SELECTED };
-        painter.rect_filled(thumb.intersect(track.shrink(2.0)), 14.0, color);
+        let left = inner.left() + at * width - stretch / 2.0;
+        let thumb = Rect::from_min_size(pos2(left, inner.top()), vec2(width + stretch, inner.height()));
+        let thumb = thumb.intersect(inner);
+        let mut faded = painter.clone();
+        faded.multiply_opacity(unfolded * unfolded);
+        let clear = GlassLook { tint: [1.0, 1.0, 1.0, 0.16], bend: 10.0, blur: 0.0 };
+        self.surface(&faded, thumb, thumb.height() / 2.0, clear, theme::SELECTED);
 
         let keys = [Key::Num1, Key::Num2, Key::Num3];
         let key = ui.input(|i| keys.iter().position(|k| i.modifiers.command && i.key_pressed(*k)));
@@ -353,51 +392,60 @@ impl App {
         }
         for (i, (id, label)) in shown.iter().copied().enumerate() {
             let page = i + first;
-            let at = pos2(track.left() + 2.0 + i as f32 * width, track.top() - 4.0);
-            let rect = Rect::from_min_size(at, vec2(width, 40.0));
-            let response = self.clickable(ui, id, rect.shrink2(vec2(0.0, 6.0)), 14.0, true);
+            let cell = Rect::from_min_size(inner.min + vec2(i as f32 * width, 0.0), vec2(width, inner.height()));
+            let response = self.clickable(ui, id, cell, cell.height() / 2.0, true);
             let current = if self.expanded { self.side } else { self.tab };
             let (interactive, selected) = (self.interactive, current == page);
             response.widget_info(|| {
                 WidgetInfo::selected(WidgetType::SelectableLabel, interactive, selected, label)
             });
             if response.clicked() {
-                self.open(page);
+                if unfolded > 0.6 {
+                    self.open(page);
+                } else {
+                    // A tap, where there is no pointer to hover with.
+                    self.tabs_until = ui.input(|i| i.time) + 3.0;
+                }
             }
             let near = (1.0 - (page as f32 - self.page.at).abs()).clamp(0.0, 1.0);
             let hover = self.hover(ui, id, &response);
-            // On glass the background varies, so labels stay brighter.
-            let resting = if self.settings.glass { theme::TEXT } else { theme::TEXT_MUTED };
-            let color = mix(resting, theme::TEXT, near.max(hover));
-            painter.text(rect.center(), Align2::CENTER_CENTER, label, strong(13.0), color);
+            let color = mix(theme::TEXT_MUTED, theme::TEXT, near.max(hover));
+            // Folded up, the current label moves to the middle and the others fade.
+            let x = egui::lerp(track.center().x..=cell.center().x, if selected { unfolded } else { 1.0 });
+            let mut painter = painter.clone();
+            painter.multiply_opacity(if selected { 1.0 } else { unfolded * unfolded });
+            painter.text(pos2(x, track.center().y), Align2::CENTER_CENTER, label, strong(13.0), color);
         }
     }
 
-    /// Close, minimize and expand, shaped like the app icon.
+    /// Close, minimize and expand, shaped like the app icon. Calm until the
+    /// pointer is on one.
     fn window_buttons(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let zoom = if self.expanded {
-            (WindowButton::Collapse, "Show one page", theme::ACCENT)
+            (WindowButton::Collapse, "Show one page")
         } else {
-            (WindowButton::Expand, "Show two pages", theme::ACCENT)
+            (WindowButton::Expand, "Show two pages")
         };
         let buttons = [
             ("window-close", WindowButton::Close, "Close and restore settings", theme::CLOSE),
             ("window-minimize", WindowButton::Minimize, "Minimize", theme::WARNING),
-            ("window-expand", zoom.0, zoom.1, zoom.2),
+            ("window-expand", zoom.0, zoom.1, theme::ACCENT),
         ];
-        let group = Rect::from_min_size(pos2(8.0, 10.0), vec2(80.0, 32.0));
-        let over = ui.rect_contains_pointer(group);
-        let near = self.transition(&ctx, "window-buttons", over, theme::FAST);
+        // The tabs push the buttons aside when they unfold.
+        let aside = self.tabs_shown.at.max(self.wide.at.clamp(0.0, 1.0));
+        let left = egui::lerp(85.0..=10.0, aside);
+        let group = Rect::from_min_size(pos2(left, BAR / 2.0 - 17.0), vec2(88.0, 34.0));
+        self.surface(&ui.painter().clone(), group, 17.0, REGULAR, theme::FILL);
         let active = ctx.input(|i| i.viewport().focused != Some(false));
         for (i, (id, kind, label, color)) in buttons.into_iter().enumerate() {
-            let center = pos2(24.0 + i as f32 * 24.0, BAR / 2.0 + 1.0);
-            let rect = Rect::from_center_size(center, vec2(24.0, 28.0));
+            let center = group.left_center() + vec2(18.0 + i as f32 * 26.0, 1.0);
+            let rect = Rect::from_center_size(center, vec2(26.0, 30.0));
             let response = self.clickable(ui, id, rect.shrink(1.0), 8.0, true);
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-            // The symbol also shows for the keyboard.
-            let near = if response.has_focus() { 1.0 } else { near };
-            let color = if active || over { color } else { theme::SELECTED };
+            let near = if response.has_focus() { 1.0 } else { self.hover(ui, id, &response) };
+            let calm = if active { theme::TEXT_MUTED } else { theme::SELECTED };
+            let color = mix(calm, color, near);
             let down = response.is_pointer_button_down_on();
             let color = if down { mix(color, Color32::BLACK, 0.25) } else { color };
             cat_button(ui.painter(), center, kind, color, near);
@@ -408,6 +456,18 @@ impl App {
                     WindowButton::Expand | WindowButton::Collapse => self.toggle_expanded(&ctx),
                 }
             }
+        }
+    }
+
+    /// Anything that is a shape of its own: glass with that theme, or else a
+    /// plain color.
+    fn surface(&self, painter: &Painter, rect: Rect, radius: f32, glass: GlassLook, plain: Color32) {
+        if self.settings.glass {
+            let pointer = painter.ctx().pointer_hover_pos().unwrap_or(Pos2::ZERO);
+            let light = if self.interactive && rect.contains(pointer) { 0.45 } else { 0.0 };
+            self.glass.paint(painter, rect, radius, glass, (pointer, light));
+        } else {
+            painter.rect_filled(rect, radius, plain);
         }
     }
 
@@ -483,7 +543,7 @@ impl App {
         };
         let shown = match message {
             Some((text, error)) => {
-                notice(&painter, x, text, if error { theme::DANGER } else { theme::WARNING });
+                self.notice(&painter, x, text, if error { theme::DANGER } else { theme::WARNING });
                 text
             }
             None => {
@@ -522,11 +582,21 @@ impl App {
         self.details(ui, &painter, snap, place.x(1.3));
     }
 
-    /// The background of rows and other content. Never glass: it has to be
-    /// easy to read.
+    /// The board behind rows and other content.
     fn group(&self, painter: &Painter, rect: Rect) {
-        let fill = if self.settings.glass { theme::GROUP.gamma_multiply(0.80) } else { theme::GROUP };
-        painter.rect_filled(rect, 18.0, fill);
+        self.surface(painter, rect, 18.0, BOARD, theme::GROUP);
+    }
+
+    /// A message in the space between the headline and the button.
+    fn notice(&self, painter: &Painter, x: f32, text: &str, color: Color32) {
+        let galley = limited(painter, text, 12.5, theme::TEXT, INNER - 54.0, 3);
+        let size = vec2(INNER, (galley.size().y + 12.0).max(36.0));
+        let rect = Rect::from_min_size(pos2(MARGIN + x, 330.0), size);
+        let plain = mix(theme::BACKGROUND, color, 0.16);
+        self.surface(painter, rect, 14.0, BOARD.colored(plain, 0.72), plain);
+        icon(painter, pos2(rect.left() + 22.0, rect.center().y), 17.0, Icon::Alert, color);
+        let at = pos2(rect.left() + 42.0, rect.center().y - galley.size().y / 2.0);
+        painter.galley(at, galley, theme::TEXT);
     }
 
     fn details(&mut self, ui: &mut Ui, painter: &Painter, snap: &Snapshot, x: f32) {
@@ -597,7 +667,9 @@ impl App {
         };
         let lit = self.transition(&ctx, "saved", available, theme::ENTER);
         let badge = pos2(left + 28.0, 100.0);
-        painter.circle_filled(badge, 28.0, mix(theme::GROUP, theme::ACCENT_DEEP, 0.55 * lit));
+        let color = mix(theme::GROUP, theme::ACCENT_DEEP, 0.55 * lit);
+        let round = Rect::from_center_size(badge, vec2(56.0, 56.0));
+        self.surface(&painter, round, 28.0, BOARD.colored(mix(theme::GROUP, theme::ACCENT_DEEP, lit), 0.55), color);
         // One smooth turn back whenever the originals return, and on while working.
         let turned = 1.0 - self.transition(&ctx, "turn", available, 0.8);
         let mut turn = if self.motion { easing::cubic_in_out(turned) } else { 0.0 };
@@ -718,7 +790,7 @@ impl App {
         self.group(&painter, row);
         let supported = self.glass.is_supported();
         let detail = if supported {
-            "See-through tabs and buttons"
+            "See-through tabs, buttons and boards"
         } else {
             "Not available on this graphics driver"
         };
@@ -794,10 +866,22 @@ impl App {
         let line = Rect::from_center_size(track.center(), vec2(track.width(), 6.0));
         painter.rect_filled(line, 3.0, theme::FILL_STRONG);
         painter.rect_filled(Rect::from_min_max(line.min, pos2(knob.x, line.bottom())), 3.0, theme::ACCENT);
-        painter.circle_filled(knob + vec2(0.0, 1.5), KNOB, Color32::from_black_alpha(70));
-        painter.circle_filled(knob, KNOB + 1.5 * down, Color32::WHITE);
+        self.knob(painter, knob, vec2(38.0, 26.0) + vec2(8.0, 5.0) * down, KNOB, down);
         if response.has_focus() {
             painter.circle_stroke(knob, KNOB + 3.5, stroke(3.0, theme::FOCUS));
+        }
+    }
+
+    /// The part of a slider or switch that moves. With the glass theme it is a
+    /// drop that turns clear while it is held.
+    fn knob(&self, painter: &Painter, at: Pos2, size: egui::Vec2, radius: f32, held: f32) {
+        if self.settings.glass {
+            let rect = Rect::from_center_size(at, size);
+            let look = GlassLook { tint: [1.0, 1.0, 1.0, 0.90 - 0.78 * held], bend: 12.0, blur: 0.0 };
+            self.glass.paint(painter, rect, size.y / 2.0, look, (at, 0.0));
+        } else {
+            painter.circle_filled(at + vec2(0.0, 1.5), radius, Color32::from_black_alpha(70));
+            painter.circle_filled(at, radius + 1.5 * held, Color32::WHITE);
         }
     }
 
@@ -806,13 +890,15 @@ impl App {
         let response = self.clickable(ui, id, row, 18.0, enabled);
         response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, label));
         let t = self.transition(ui.ctx(), &format!("{id}-switch"), on, theme::EXIT);
+        let held = response.is_pointer_button_down_on();
+        let down = self.transition(ui.ctx(), &format!("{id}-held"), held, theme::FAST);
         let base = Rect::from_center_size(pos2(row.right() - 16.0 - 25.0, row.center().y), vec2(50.0, 30.0));
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(if enabled { 1.0 } else { 0.4 });
-        painter.rect_filled(base, 15.0, mix(theme::FILL_STRONG, theme::ACCENT, t));
+        let color = mix(theme::FILL_STRONG, theme::ACCENT, t);
+        self.surface(&painter, base, 15.0, BOARD.colored(color, 0.55 + 0.25 * t), color);
         let knob = pos2(base.left() + 15.0 + 20.0 * easing::cubic_in_out(t), base.center().y);
-        painter.circle_filled(knob + vec2(0.0, 1.0), 13.0, Color32::from_black_alpha(60));
-        painter.circle_filled(knob, 13.0, Color32::WHITE);
+        self.knob(&painter, knob, vec2(28.0, 24.0) + vec2(8.0, 5.0) * down, 13.0, down);
         response.clicked()
     }
 
@@ -921,7 +1007,7 @@ impl App {
         let left = window.center().x - SIZE.x / 2.0;
         let top = window.bottom() - (SIZE.y + 8.0) * slide;
         let sheet = Rect::from_min_size(pos2(left, top), SIZE);
-        painter.rect_filled(sheet, 26.0, theme::SHEET);
+        self.surface(&painter, sheet, 26.0, SHEET, theme::SHEET);
 
         let title = "Turn on full performance?";
         painter.text(pos2(left + PAD, top + 36.0), Align2::LEFT_CENTER, title, strong(20.0), theme::TEXT);
@@ -979,7 +1065,9 @@ impl App {
         let square = Rect::from_center_size(center, vec2(22.0, 22.0));
         let painter = ui.painter();
         let edge = stroke(1.5, mix(theme::TEXT_MUTED, theme::ACCENT, t));
-        painter.rect(square, 7.0, mix(theme::FILL, theme::ACCENT, t), edge, StrokeKind::Inside);
+        let fill = mix(theme::FILL, theme::ACCENT, t);
+        self.surface(painter, square, 7.0, BOARD.colored(fill, 0.35 + 0.45 * t), fill);
+        painter.rect_stroke(square, 7.0, edge, StrokeKind::Inside);
         if t > 0.0 {
             icon(painter, center, 17.0 * t, Icon::Check, theme::ON_ACCENT);
         }
@@ -1028,8 +1116,8 @@ impl App {
         let shape = rect.shrink2(vec2(3.0, 1.0) * press);
         if self.settings.glass {
             let light = ui.ctx().pointer_hover_pos().unwrap_or(rect.center());
-            self.glass.paint(painter, shape, radius, REGULAR, (light, hover));
-            painter.rect_filled(shape, radius, fill.gamma_multiply(look.solid * live));
+            let look = REGULAR.toward(REGULAR.colored(fill, 0.80), look.solid * live);
+            self.glass.paint(painter, shape, radius, look, (light, hover * (0.7 + 0.3 * press)));
         } else {
             painter.rect_filled(shape, radius, fill);
         }
@@ -1122,16 +1210,6 @@ fn limited(
     let mut job = egui::text::LayoutJob::simple(text.into(), body(size), color, width);
     job.wrap.max_rows = rows;
     painter.layout_job(job)
-}
-
-/// A message in the space between the headline and the button.
-fn notice(painter: &Painter, x: f32, text: &str, color: Color32) {
-    let galley = limited(painter, text, 12.5, theme::TEXT, INNER - 54.0, 3);
-    let rect = Rect::from_min_size(pos2(MARGIN + x, 330.0), vec2(INNER, (galley.size().y + 12.0).max(36.0)));
-    painter.rect_filled(rect, 14.0, mix(theme::BACKGROUND, color, 0.16));
-    icon(painter, pos2(rect.left() + 22.0, rect.center().y), 17.0, Icon::Alert, color);
-    let at = pos2(rect.left() + 42.0, rect.center().y - galley.size().y / 2.0);
-    painter.galley(at, galley, theme::TEXT);
 }
 
 fn duration(seconds: u32) -> String {

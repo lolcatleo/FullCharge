@@ -83,6 +83,10 @@ pub trait Platform: Store {
     fn original(&self, change: &Self::Change) -> String;
     fn encode(changes: &[Self::Change]) -> String;
     fn decode(&self, text: &str) -> Result<Vec<Self::Change>, String>;
+    /// Facts about the PC for the log, which help to explain a slow one.
+    fn facts(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The originals as a file people can read and use by hand.
     fn readable(changes: &[Self::Change]) -> String;
 }
@@ -209,6 +213,9 @@ impl<P: Platform> Controller<P> {
             return Err("This PC doesn't share any power settings that can be changed.".into());
         }
         self.backend.log(LogKind::Info, "Turning on full performance".into());
+        for fact in self.backend.facts() {
+            self.backend.log(LogKind::Info, fact);
+        }
         self.backend.save_backup(&P::encode(&changes))?;
         match self.backend.export(&P::readable(&changes)) {
             Ok(file) => self.backend.log(LogKind::Info, format!("Saved your originals to {file}")),

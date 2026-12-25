@@ -10,6 +10,8 @@ pub mod linux;
 pub use linux as platform;
 
 #[cfg(windows)]
+mod nvidia;
+#[cfg(windows)]
 pub mod win;
 #[cfg(windows)]
 pub use win as platform;

@@ -229,19 +229,16 @@ pub enum WindowButton {
 }
 
 /// A window button in the shape of the app icon: a small cat head. `near`
-/// raises the ears and shows the symbol.
+/// raises the ears.
 pub fn cat_button(painter: &Painter, c: Pos2, kind: WindowButton, color: Color32, near: f32) {
-    const R: f32 = 6.5;
+    const R: f32 = 7.0;
     for side in [-1.0_f32, 1.0] {
         let at = |a: f32, r: f32| c + vec2(side * a.sin(), -a.cos()) * r;
         let ear = vec![at(0.18, R - 0.8), at(0.72, R + 4.0 + 1.2 * near), at(1.18, R - 0.8)];
         painter.add(Shape::convex_polygon(ear, color, stroke(0.8, color)));
     }
     painter.circle_filled(c, R, color);
-    if near <= 0.0 {
-        return;
-    }
-    let pen = stroke(1.4, Color32::from_black_alpha((190.0 * near) as u8));
+    let pen = stroke(1.4, Color32::from_black_alpha((170.0 + 50.0 * near) as u8));
     let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
         painter.line_segment([c + vec2(x1, y1), c + vec2(x2, y2)], pen);
     };

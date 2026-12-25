@@ -5,7 +5,7 @@ Created by lolcat.
 
 ![Performance and Restore side by side](docs/expanded.png)
 
-![The Liquid Glass theme with the Settings tab](docs/liquid-glass.png)
+![The Liquid Glass theme with the Restore tab](docs/liquid-glass.png)
 
 *Preview images use example data.*
 
@@ -34,7 +34,7 @@ it to the app menu. It needs polkit (`pkexec`) to ask for the admin password.
 
 - **Turn off at:** the battery level, from 10% to 100%, at which full performance
   turns off and all settings are restored. At 100% it turns off as soon as you unplug.
-- **Liquid Glass:** see-through tabs and buttons. Off at first.
+- **Liquid Glass:** see-through tabs, buttons and boards. Off at first.
 
 They are kept in `HKLM\SOFTWARE\lolcat\Fullcharge` on Windows and in
 `~/.config/fullcharge/settings` on Linux.
@@ -43,8 +43,16 @@ They are kept in `HKLM\SOFTWARE\lolcat\Fullcharge` on Windows and in
 
 - Copies the plugged-in values of the active power plan to its on-battery values:
   processor, PCI Express, graphics, Wi-Fi, and Intel/AMD groups if present.
-- Uses the plugged-in Windows power mode on battery too.
+- Sets about 30 power values that cause stutter to their fastest setting, many of them
+  hidden: no parked CPU cores, no slow start, USB, Wi-Fi and disks stay awake. The list
+  is `TARGETS` in `src/windows_plan.rs`.
+- Uses the Best performance power mode on battery.
 - Stops battery saver from starting by itself.
+- NVIDIA driver: lifts the Battery Boost frame limit, turns quiet mode off and prefers
+  maximum performance. Games pick this up when they start.
+- Raises the screen to its highest refresh rate, if it is the only screen.
+- Tells Windows to use the fast graphics chip for games it knows, unless you already
+  picked one for a game.
 - Registry values, changed directly:
 
 | Value | Set to |
@@ -55,6 +63,9 @@ They are kept in `HKLM\SOFTWARE\lolcat\Fullcharge` on Windows and in
 | `...\SystemProfile\Tasks\Games\Scheduling Category` | High |
 | `HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled` | 1 |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR\HistoricalCaptureEnabled` | 0 |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR\AppCaptureEnabled` | 0 |
+| `HKCU\System\GameConfigStore\GameDVR_Enabled` | 0 |
+| `HKCU\Software\Microsoft\DirectX\UserGpuPreferences\<game>` | GpuPreference=2 |
 | `HKLM\SYSTEM\CurrentControlSet\Control\Power\CoalescingTimerInterval` | deleted if present |
 | `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\CoalescingTimerInterval` | deleted if present |
 
@@ -110,6 +121,7 @@ On Linux:
 ## Limits
 
 Some laptops lower CPU or GPU power in firmware when unplugged. No app can lift that.
+On Windows, Fullcharge says so when it can see the laptop holding its CPU back.
 
 ## Build
 
@@ -127,5 +139,5 @@ the window in `src/ui.rs`.
 The look follows Apple's Human Interface Guidelines. The font is Inter, under the SIL Open Font License
 (see `assets/fonts`).
 
-Window: drag the title bar to move it. Double-click it, or use the green cat, to
+Window: point at the tab in the title bar to see all tabs. Drag the bar to move the window. Double-click it, or use the green cat, to
 show two pages side by side. Ctrl+1, Ctrl+2 and Ctrl+3 switch tabs.
